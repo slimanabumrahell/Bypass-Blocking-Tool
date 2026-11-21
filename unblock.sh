@@ -639,6 +639,7 @@ kill_core() {
 
 # build config + start sing-box + wait for tun0. returns 0 when the process is alive.
 launch_core() {
+  cleanup_leftovers
   build_config
   CHK=$("$SINGBOX_BIN" check -c "$CONFIG_FILE" 2>&1) || { say "$CHK"; die "Config is invalid."; }
   : > "$LOG_FILE"
@@ -1042,114 +1043,4 @@ proxy_cmd() {
       ;;
     status|"")
       if [ -n "$PROXY_IP" ]; then info "Saved proxy  : $(proxy_summary)"; else info "Saved proxy  : none"; fi
-      if is_running && [ -s "$ACTIVE_PROXY_FILE" ]; then info "Active proxy : $(cat "$ACTIVE_PROXY_FILE")"; else info "Active proxy : none"; fi
-      ;;
-    *) die "Usage: proxy on | proxy off | proxy set | proxy clear | proxy status" ;;
-  esac
-}
-
-all_cmd() {
-  case "$1" in
-    on)  switch_mode both ;;
-    off|stop)
-      # also cleans up after a crashed / killed tunnel (stale tun0, ip rules, IPv6 rule, Private DNS)
-      if is_running || [ -f "$STATE_FILE" ] || ip link show tun0 >/dev/null 2>&1; then stop_bypass; else warn "Nothing is running."; fi ;;
-    status|"") check_status ;;
-    *) die "Usage: all on | all off | all status" ;;
-  esac
-}
-
-# ---------------------------------------------------------------- autostart / uninstall
-
-autostart() {
-  case "$1" in
-    on)
-      [ -d /data/adb/service.d ] || mkdir -p /data/adb/service.d
-      cat > "$BOOT_HOOK" <<EOF
-#!/system/bin/sh
-until [ "\$(getprop sys.boot_completed)" = "1" ]; do sleep 5; done
-sleep 20
-sh $SELF start --no-ask >> $WORK_DIR/boot.log 2>&1
-EOF
-      chmod 755 "$BOOT_HOOK"
-      ok "Autostart enabled ($BOOT_HOOK). Needs Magisk / KernelSU / APatch."
-      info "At boot: WARP + proxy if a proxy is saved in $USER_CONF (falls back to WARP only if the proxy fails), otherwise WARP only."
-      ;;
-    off) rm -f "$BOOT_HOOK"; ok "Autostart disabled." ;;
-    *) die "Usage: autostart on|off" ;;
-  esac
-}
-
-uninstall_all() {
-  is_running && stop_bypass
-  rm -f "$BOOT_HOOK"
-  rm -rf "$WORK_DIR"
-  [ -n "$PURGE" ] && rm -f "$CRED_FILE" "$USER_CONF"
-  ok "Uninstalled. (Credentials kept in $CRED_FILE; use PURGE=1 to delete them too.)"
-}
-
-usage() {
-  say "${CYAN}Root Network Unblocker v$VERSION${NC}  (WARP and/or proxy, all device traffic)"
-  say ""
-  say "${CYAN}WARP only${NC}  (device -> WARP)"
-  say "  su -c 'sh $SELF warp on'"
-  say "  su -c 'sh $SELF warp off'"
-  say "${CYAN}Proxy only${NC} (device -> proxy)"
-  say "  su -c 'sh $SELF proxy set'      ${YELLOW}# socks5 | socks4 | http | https, ip, port, user/pass${NC}"
-  say "  su -c 'sh $SELF proxy on'"
-  say "  su -c 'sh $SELF proxy off'"
-  say "  su -c 'sh $SELF proxy clear'    ${YELLOW}# forget the saved proxy${NC}"
-  say "${CYAN}Both together${NC} (device -> WARP -> proxy)"
-  say "  su -c 'sh $SELF all on'         ${GREEN}# start both${NC}"
-  say "  su -c 'sh $SELF all off'        ${RED}# stop both, restore the network${NC}"
-  say ""
-  say "  su -c 'sh $SELF install|status|logs|doctor|renew|restart'"
-  say "  su -c 'sh $SELF start [--no-ask]'   ${YELLOW}# classic: asks about a proxy${NC}"
-  say "  su -c 'sh $SELF stop'               ${YELLOW}# same as: all off (also repairs a crashed tunnel)${NC}"
-  say "  su -c 'sh $SELF autostart on|off'"
-  say "  su -c 'sh $SELF uninstall'"
-  say "Env: PROXY_TYPE PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS PROXY_SNI PROXY_INSECURE=1"
-  say "     BLOCK_IPV6=0 (do not block IPv6)  HIDE_PASS=1 (hide password while typing)"
-  say "     PRIVATE_DNS=keep (do not touch Android Private DNS)  KEEP_ON_FAIL=1 (keep a failed tunnel for debugging)"
-  say "     WARP_PORT (2408|500|1701|4500)  WARP_ENDPOINT  TUN_STACK (system|gvisor)  SB_VER  SB_URL  FORCE=1"
-}
-
-# ---- main ----
-case "$1" in
-  ""|help|-h|--help) usage; exit 0 ;;
-  version|-v|--version) say "Root Network Unblocker v$VERSION"; exit 0 ;;
-esac
-
-[ "$(id -u)" -eq 0 ] || die "Root access required. Run with: su -c 'sh $SELF $1'"
-
-PROXY_EXPLICIT=""; [ -n "$PROXY_IP" ] && PROXY_EXPLICIT=1   # proxy given on the command line
-load_user_conf
-WARP_FIXED=""; [ -n "$WARP_ENDPOINT$WARP_PORT" ] && WARP_FIXED=1   # user pinned an endpoint/port -> no auto-search
-SB_VER="${SB_VER:-1.10.1}"
-WARP_ENDPOINT="${WARP_ENDPOINT:-162.159.192.1}"
-WARP_PORT="${WARP_PORT:-2408}"
-TUN_STACK="${TUN_STACK:-system}"
-PRIVATE_DNS="${PRIVATE_DNS:-off}"
-MODE=""
-CHAIN_OFFERED=""
-
-for _arg in "$@"; do
-  case "$_arg" in --no-ask|--yes|-y) NOASK=1 ;; esac
-done
-
-case "$1" in
-  install)   install_core ;;
-  start)     start_bypass ;;
-  stop)      all_cmd off ;;
-  restart)   NOASK=1; MODE="$(current_mode)"; is_running && stop_bypass; start_bypass ;;
-  status)    check_status ;;
-  logs)      show_logs ;;
-  doctor)    doctor ;;
-  renew)     renew_warp ;;
-  warp)      warp_cmd "$2" ;;
-  proxy)     proxy_cmd "$2" ;;
-  all|both)  all_cmd "$2" ;;
-  autostart) autostart "$2" ;;
-  uninstall) uninstall_all ;;
-  *)         usage; exit 1 ;;
-esac
+      if is_running && [ -s "$
