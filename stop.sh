@@ -1,10 +1,11 @@
 #!/system/bin/sh
 # Stop the unblocker and restore your normal network settings.
 #
-#   sh stop.sh          -> stop everything (WARP + proxy); also repairs a crashed tunnel
-#   sh stop.sh all      -> same
-#   sh stop.sh warp     -> stop only WARP  (proxy keeps running if it was chained)
-#   sh stop.sh proxy    -> stop only the proxy (WARP keeps running if it was chained)
+#   sh stop.sh            -> stop everything (WARP, proxy, ByeDPI, Xray-core, wireproxy); also repairs a crashed tunnel
+#   sh stop.sh all        -> same
+#   sh stop.sh warp       -> stop only WARP  (proxy keeps running if it was chained)
+#   sh stop.sh proxy      -> stop only the proxy (WARP keeps running if it was chained)
+#   sh stop.sh dpi | xray | wireproxy -> stop that mode
 
 SELF="/data/local/tmp/unblock.sh"
 HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
@@ -17,7 +18,10 @@ fi
 [ -f "$SELF" ] || { echo "[x] $SELF not found - nothing to stop."; exit 1; }
 
 case "$1" in
-  warp)  exec sh "$SELF" warp off ;;
-  proxy) exec sh "$SELF" proxy off ;;
-  *)     exec sh "$SELF" all off ;;
+  warp)      exec sh "$SELF" warp off ;;
+  proxy)     exec sh "$SELF" proxy off ;;
+  dpi)       exec sh "$SELF" dpi off ;;
+  xray)      exec sh "$SELF" xray off ;;
+  wireproxy) exec sh "$SELF" wireproxy off ;;
+  *)         exec sh "$SELF" all off ;;
 esac

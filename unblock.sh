@@ -1,29 +1,43 @@
 #!/system/bin/sh
-# Root Network Unblocker v2.5 - Cloudflare WARP TUN tunnel (sing-box) for rooted Android
+# Root Network Unblocker v3.0 - sing-box + Xray-core + ByeDPI + wireproxy + Cloudflare WARP for rooted Android
 # Path: /data/local/tmp/unblock.sh
 #
-# Modes:    warp  = device -> WARP -> internet
-#           proxy = device -> proxy -> internet   (no WARP)
-#           all   = device -> WARP -> proxy -> internet
+# Modes:    warp      = device -> WARP -> internet                 (sing-box, built-in WireGuard)
+#           proxy     = device -> proxy -> internet                (socks5 / socks4 / http / https)
+#           all       = device -> WARP -> proxy -> internet
+#           dpi       = device -> ByeDPI -> internet               (local anti-DPI, no server needed)
+#           xray      = device -> Xray-core -> your server         (vless / vmess / trojan / shadowsocks link)
+#           wireproxy = device -> wireproxy (WARP, userspace) -> internet
 #
-# Commands: install | start [--no-ask] | stop | restart | status | logs | doctor | renew
+# Commands: install [all|singbox|xray|byedpi|wireproxy|warp] | start [--no-ask] | stop | restart
+#           status | logs | doctor | renew
 #           warp  on|off|status
 #           proxy on|off|set|clear|status
 #           all   on|off|status
-#           autostart on|off | uninstall | version | help
+#           dpi   on|off|status
+#           xray  on|off|set|clear|status
+#           wireproxy on|off|status
+#           autostart on [mode]|off | uninstall | version | help
 #
-# Written for Android's mksh (/system/bin/sh): no bashisms, no "local".
+# Written for Android's mksh (/system/bin/sh): no bashisms, no "local", no awk.
 
-VERSION="2.5"
+VERSION="3.0"
 
 export PATH="$PATH:/system/bin:/system/xbin:/data/data/com.termux/files/usr/bin"
 
 SELF="/data/local/tmp/unblock.sh"
 WORK_DIR="/data/local/tmp/unblocker"
 SINGBOX_BIN="$WORK_DIR/sing-box"
+XRAY_BIN="$WORK_DIR/xray"
+DPI_BIN="$WORK_DIR/ciadpi"
+WP_BIN="$WORK_DIR/wireproxy"
 CONFIG_FILE="$WORK_DIR/config.json"
+XRAY_CONF_OUT="$WORK_DIR/xray.json"
+WP_CONF_OUT="$WORK_DIR/wireproxy.conf"
 PID_FILE="$WORK_DIR/singbox.pid"
+HELPER_PID_FILE="$WORK_DIR/helper.pid"
 LOG_FILE="$WORK_DIR/sing-box.log"
+HELPER_LOG="$WORK_DIR/helper.log"
 STATE_FILE="$WORK_DIR/state.env"
 ACTIVE_PROXY_FILE="$WORK_DIR/active.proxy"
 MODE_FILE="$WORK_DIR/active.mode"
@@ -40,13 +54,24 @@ say()  { printf '%b\n' "$*"; }
 info() { say "${CYAN}[*] $*${NC}"; }
 warn() { say "${YELLOW}[!] $*${NC}"; }
 ok()   { say "${GREEN}[+] $*${NC}"; }
-die()  { say "${RED}[x] $*${NC}"; exit 1; }
+
+# While a start is in progress, any fatal error first puts the phone's network back.
+STARTING=""
+die() {
+  say "${RED}[x] $*${NC}"
+  if [ -n "$STARTING" ]; then
+    STARTING=""
+    emergency_restore
+    say "${YELLOW}[!] Network restored to previous settings.${NC}"
+  fi
+  exit 1
+}
 
 # ---------------------------------------------------------------- helpers
 
 is_running() { [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; }
 
-# warp | proxy | both  (empty when nothing is running)
+# warp | proxy | both | dpi | xray | wireproxy  (empty when nothing is running)
 current_mode() { is_running && cat "$MODE_FILE" 2>/dev/null; }
 
 need_curl() { command -v curl >/dev/null 2>&1 || die "curl not found. In Termux run: pkg install curl"; }
@@ -54,7 +79,7 @@ need_curl() { command -v curl >/dev/null 2>&1 || die "curl not found. In Termux 
 json_esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
 # Optional persistent settings (/data/adb/unblock.conf). Command-line env wins.
-CONF_VARS="PROXY_TYPE PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS PROXY_SNI PROXY_INSECURE WARP_ENDPOINT WARP_PORT TUN_STACK SB_VER BLOCK_IPV6 HIDE_PASS PRIVATE_DNS KEEP_ON_FAIL DNS_TRIES"
+CONF_VARS="PROXY_TYPE PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS PROXY_SNI PROXY_INSECURE WARP_ENDPOINT WARP_PORT TUN_STACK SB_VER BLOCK_IPV6 HIDE_PASS PRIVATE_DNS KEEP_ON_FAIL DNS_TRIES XRAY_LINK XRAY_CONFIG XRAY_PORT XRAY_VER DPI_ARGS DPI_PORT DPI_TEST_URL WP_PORT WP_VER BYEDPI_REF BYEDPI_URL BYEDPI_BIN SB_URL XRAY_URL WP_URL GH_MIRROR DOH_URL"
 load_user_conf() {
   [ -f "$USER_CONF" ] || return 0
   for v in $CONF_VARS; do
@@ -161,29 +186,32 @@ proxy_wizard() {
   fi
 }
 
-# ---- persist / remove proxy lines in /data/adb/unblock.conf (other settings are kept)
-PROXY_LINE_RE='^[[:space:]]*PROXY_(TYPE|IP|PORT|USER|PASS)='
-
-remove_proxy_conf() {
+# ---- persistent settings file: delete / add lines (other settings are kept)
+# conf_del 'NAME1|NAME2'   conf_put NAME value
+conf_del() {
   [ -f "$USER_CONF" ] || return 0
   ( umask 077
-    grep -Ev "$PROXY_LINE_RE" "$USER_CONF" > "$USER_CONF.tmp"
+    grep -Ev "^[[:space:]]*($1)=" "$USER_CONF" > "$USER_CONF.tmp"
     cat "$USER_CONF.tmp" > "$USER_CONF"
     rm -f "$USER_CONF.tmp" )
 }
 
-save_proxy_conf() {
+conf_put() {
   mkdir -p "$(dirname "$USER_CONF")"
-  remove_proxy_conf
-  ( umask 077
-    {
-      printf 'PROXY_TYPE=%s\n' "$(sq "$PROXY_TYPE")"
-      printf 'PROXY_IP=%s\n'   "$(sq "$PROXY_IP")"
-      printf 'PROXY_PORT=%s\n' "$(sq "$PROXY_PORT")"
-      [ -n "$PROXY_USER" ] && printf 'PROXY_USER=%s\n' "$(sq "$PROXY_USER")"
-      [ -n "$PROXY_PASS" ] && printf 'PROXY_PASS=%s\n' "$(sq "$PROXY_PASS")"
-    } >> "$USER_CONF" )
+  ( umask 077; printf '%s=%s\n' "$1" "$(sq "$2")" >> "$USER_CONF" )
   chmod 600 "$USER_CONF" 2>/dev/null
+}
+
+remove_proxy_conf() { conf_del 'PROXY_(TYPE|IP|PORT|USER|PASS)'; }
+
+save_proxy_conf() {
+  remove_proxy_conf
+  conf_put PROXY_TYPE "$PROXY_TYPE"
+  conf_put PROXY_IP   "$PROXY_IP"
+  conf_put PROXY_PORT "$PROXY_PORT"
+  [ -n "$PROXY_USER" ] && conf_put PROXY_USER "$PROXY_USER"
+  [ -n "$PROXY_PASS" ] && conf_put PROXY_PASS "$PROXY_PASS"
+  return 0
 }
 
 # Questions shown by plain "start" (auto mode; only on an interactive terminal and without --no-ask)
@@ -220,36 +248,159 @@ ensure_proxy() {
   fi
 }
 
-# ---------------------------------------------------------------- install
+# ---------------------------------------------------------------- install (sing-box, Xray-core, ByeDPI, wireproxy, WARP account)
 
-download_core() {
-  need_curl
-  mkdir -p "$WORK_DIR" && chmod 700 "$WORK_DIR"
+DEFAULT_DPI_ARGS="--disorder 1 --auto=torst --tlsrec 1+s"
 
+# GH_MIRROR (optional): a prefix put in front of every GitHub URL, for networks where GitHub is blocked.
+gh() { printf '%s%s' "$GH_MIRROR" "$1"; }
+
+detect_arch() {
   case "$(uname -m)" in
-    aarch64|arm64) SB_ARCH="arm64" ;;
-    armv7*|armv8l|arm) SB_ARCH="armv7" ;;
-    x86_64) SB_ARCH="amd64" ;;
-    i686|i386) SB_ARCH="386" ;;
+    aarch64|arm64)     ARCH="arm64" ;;
+    armv7*|armv8l|arm) ARCH="armv7" ;;
+    x86_64)            ARCH="amd64" ;;
+    i686|i386)         ARCH="386" ;;
     *) die "Unsupported architecture: $(uname -m)" ;;
   esac
+}
 
-  URL="${SB_URL:-https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-android-${SB_ARCH}.tar.gz}"
-  info "Downloading sing-box ${SB_VER} (${SB_ARCH})..."
-  curl -fL --retry 3 --connect-timeout 15 -o "$WORK_DIR/sb.tar.gz" "$URL" \
-    || die "Download failed. Check internet, or set SB_URL=<mirror link>."
+# fetch URL OUTFILE
+fetch() { curl -fL --retry 3 --connect-timeout 15 -o "$2" "$1"; }
 
-  tar -xzf "$WORK_DIR/sb.tar.gz" -C "$WORK_DIR" || die "Extraction failed."
+unzip_cmd() {
+  if command -v unzip >/dev/null 2>&1; then unzip "$@"
+  elif command -v busybox >/dev/null 2>&1; then busybox unzip "$@"
+  else return 127; fi
+}
+
+download_singbox() {
+  need_curl; detect_arch
+  mkdir -p "$WORK_DIR" && chmod 700 "$WORK_DIR"
+  URL="${SB_URL:-$(gh "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-android-${ARCH}.tar.gz")}"
+  info "Downloading sing-box ${SB_VER} (${ARCH})..."
+  fetch "$URL" "$WORK_DIR/sb.tar.gz" || die "sing-box download failed. Check internet, or set SB_URL=<mirror link> / GH_MIRROR=<prefix>."
+  tar -xzf "$WORK_DIR/sb.tar.gz" -C "$WORK_DIR" || die "sing-box extraction failed."
   mv "$WORK_DIR"/sing-box-*/sing-box "$SINGBOX_BIN" 2>/dev/null || die "sing-box binary not found in archive."
   rm -rf "$WORK_DIR"/sing-box-* "$WORK_DIR/sb.tar.gz"
   chmod 755 "$SINGBOX_BIN"
+  "$SINGBOX_BIN" version >/dev/null 2>&1 || die "Downloaded sing-box does not run on this device."
+  ok "sing-box installed: $("$SINGBOX_BIN" version 2>/dev/null | head -n1)"
+}
 
-  "$SINGBOX_BIN" version >/dev/null 2>&1 || die "Downloaded binary does not run on this device."
-  ok "Core installed: $("$SINGBOX_BIN" version 2>/dev/null | head -n1)"
+download_xray() {
+  need_curl; detect_arch
+  mkdir -p "$WORK_DIR" && chmod 700 "$WORK_DIR"
+  case "$ARCH" in
+    arm64) XNAMES="Xray-android-arm64-v8a.zip Xray-linux-arm64-v8a.zip" ;;
+    armv7) XNAMES="Xray-linux-arm32-v7a.zip" ;;
+    amd64) XNAMES="Xray-android-amd64.zip Xray-linux-64.zip" ;;
+    386)   XNAMES="Xray-linux-32.zip" ;;
+  esac
+  if [ -n "$XRAY_VER" ]; then XBASE="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VER#v}"
+  else XBASE="https://github.com/XTLS/Xray-core/releases/latest/download"; fi
+  rm -f "$WORK_DIR/xray.zip"
+  _got=""
+  if [ -n "$XRAY_URL" ]; then
+    info "Downloading Xray-core from XRAY_URL..."
+    fetch "$XRAY_URL" "$WORK_DIR/xray.zip" && _got=1
+  else
+    for _n in $XNAMES; do
+      info "Downloading Xray-core ($_n)..."
+      fetch "$(gh "$XBASE/$_n")" "$WORK_DIR/xray.zip" && { _got=1; break; }
+    done
+  fi
+  [ -n "$_got" ] || { warn "Xray-core download failed. Check internet, or set XRAY_URL=<zip link> / GH_MIRROR=<prefix>."; return 1; }
+  rm -rf "$WORK_DIR/xray.tmp"; mkdir -p "$WORK_DIR/xray.tmp"
+  unzip_cmd -o -q "$WORK_DIR/xray.zip" xray -d "$WORK_DIR/xray.tmp" 2>/dev/null \
+    || unzip_cmd -o "$WORK_DIR/xray.zip" xray -d "$WORK_DIR/xray.tmp" >/dev/null 2>&1 \
+    || { warn "Could not unzip Xray-core (install unzip: pkg install unzip)."; rm -rf "$WORK_DIR/xray.tmp" "$WORK_DIR/xray.zip"; return 1; }
+  [ -f "$WORK_DIR/xray.tmp/xray" ] || { warn "xray binary not found in the archive."; rm -rf "$WORK_DIR/xray.tmp" "$WORK_DIR/xray.zip"; return 1; }
+  mv "$WORK_DIR/xray.tmp/xray" "$XRAY_BIN"
+  rm -rf "$WORK_DIR/xray.tmp" "$WORK_DIR/xray.zip"
+  chmod 755 "$XRAY_BIN"
+  "$XRAY_BIN" version >/dev/null 2>&1 || { warn "Downloaded Xray-core does not run on this device."; rm -f "$XRAY_BIN"; return 1; }
+  ok "Xray-core installed: $("$XRAY_BIN" version 2>/dev/null | head -n1)"
+}
+
+download_wireproxy() {
+  need_curl; detect_arch
+  mkdir -p "$WORK_DIR" && chmod 700 "$WORK_DIR"
+  case "$ARCH" in
+    arm64) WN="wireproxy_linux_arm64.tar.gz" ;;
+    armv7) WN="wireproxy_linux_arm.tar.gz" ;;
+    amd64) WN="wireproxy_linux_amd64.tar.gz" ;;
+    386)   WN="wireproxy_linux_386.tar.gz" ;;
+  esac
+  URL="${WP_URL:-$(gh "https://github.com/pufferffish/wireproxy/releases/download/v${WP_VER}/$WN")}"
+  info "Downloading wireproxy ${WP_VER} ($WN)..."
+  fetch "$URL" "$WORK_DIR/wp.tar.gz" || { warn "wireproxy download failed. Check internet, or set WP_URL=<tar.gz link> / GH_MIRROR=<prefix>."; rm -f "$WORK_DIR/wp.tar.gz"; return 1; }
+  rm -rf "$WORK_DIR/wp.tmp"; mkdir -p "$WORK_DIR/wp.tmp"
+  tar -xzf "$WORK_DIR/wp.tar.gz" -C "$WORK_DIR/wp.tmp" 2>/dev/null || { warn "wireproxy extraction failed."; rm -rf "$WORK_DIR/wp.tmp" "$WORK_DIR/wp.tar.gz"; return 1; }
+  _f=$(find "$WORK_DIR/wp.tmp" -type f -name wireproxy 2>/dev/null | head -n1)
+  [ -n "$_f" ] || { warn "wireproxy binary not found in the archive."; rm -rf "$WORK_DIR/wp.tmp" "$WORK_DIR/wp.tar.gz"; return 1; }
+  mv "$_f" "$WP_BIN"
+  rm -rf "$WORK_DIR/wp.tmp" "$WORK_DIR/wp.tar.gz"
+  chmod 755 "$WP_BIN"
+  "$WP_BIN" -v >/dev/null 2>&1; [ $? -lt 126 ] || { warn "Downloaded wireproxy does not run on this device."; rm -f "$WP_BIN"; return 1; }
+  ok "wireproxy installed: $WP_VER"
+}
+
+# ByeDPI ships no Android binary, so it is compiled once on the phone (needs: pkg install clang make).
+# Alternatives: BYEDPI_BIN=/path/to/ciadpi  or  BYEDPI_URL=<tar.gz containing ciadpi>
+install_byedpi() {
+  mkdir -p "$WORK_DIR" && chmod 700 "$WORK_DIR"
+  if [ -n "$BYEDPI_BIN" ]; then
+    [ -f "$BYEDPI_BIN" ] || { warn "BYEDPI_BIN file not found: $BYEDPI_BIN"; return 1; }
+    cp "$BYEDPI_BIN" "$DPI_BIN" && chmod 755 "$DPI_BIN"
+  elif [ -n "$BYEDPI_URL" ]; then
+    need_curl
+    rm -rf "$WORK_DIR/dpi.tmp"; mkdir -p "$WORK_DIR/dpi.tmp"
+    info "Downloading ByeDPI from BYEDPI_URL..."
+    fetch "$BYEDPI_URL" "$WORK_DIR/dpi.tar.gz" && tar -xzf "$WORK_DIR/dpi.tar.gz" -C "$WORK_DIR/dpi.tmp" 2>/dev/null \
+      || { warn "ByeDPI download / extraction failed."; rm -rf "$WORK_DIR/dpi.tmp" "$WORK_DIR/dpi.tar.gz"; return 1; }
+    _f=$(find "$WORK_DIR/dpi.tmp" -type f -name ciadpi 2>/dev/null | head -n1)
+    [ -n "$_f" ] || { warn "ciadpi not found in the archive."; rm -rf "$WORK_DIR/dpi.tmp" "$WORK_DIR/dpi.tar.gz"; return 1; }
+    mv "$_f" "$DPI_BIN"; chmod 755 "$DPI_BIN"
+    rm -rf "$WORK_DIR/dpi.tmp" "$WORK_DIR/dpi.tar.gz"
+  elif command -v ciadpi >/dev/null 2>&1; then
+    cp "$(command -v ciadpi)" "$DPI_BIN" && chmod 755 "$DPI_BIN"
+    info "Using the ciadpi found in PATH."
+  else
+    need_curl
+    _cc=""
+    for _c in clang gcc cc; do command -v "$_c" >/dev/null 2>&1 && { _cc="$_c"; break; }; done
+    if [ -z "$_cc" ] || ! command -v make >/dev/null 2>&1; then
+      warn "ByeDPI is built on the phone, but no compiler was found."
+      warn "In Termux run:  pkg install -y clang make   and then:  su -c 'sh $SELF install byedpi'"
+      return 1
+    fi
+    _ref="${BYEDPI_REF:-main}"
+    _b="$WORK_DIR/byedpi.build"
+    rm -rf "$_b"; mkdir -p "$_b"
+    info "Downloading ByeDPI source ($_ref)..."
+    fetch "$(gh "https://github.com/hufrea/byedpi/archive/refs/heads/$_ref.tar.gz")" "$_b/src.tar.gz" \
+      || fetch "$(gh "https://github.com/hufrea/byedpi/archive/refs/tags/$_ref.tar.gz")" "$_b/src.tar.gz" \
+      || { warn "ByeDPI source download failed. Set GH_MIRROR=<prefix> or BYEDPI_URL / BYEDPI_BIN."; rm -rf "$_b"; return 1; }
+    tar -xzf "$_b/src.tar.gz" -C "$_b" 2>/dev/null || { warn "ByeDPI source extraction failed."; rm -rf "$_b"; return 1; }
+    _d=$(ls -d "$_b"/byedpi-*/ 2>/dev/null | head -n1)
+    [ -n "$_d" ] && [ -f "${_d}Makefile" ] || { warn "ByeDPI source layout not recognised."; rm -rf "$_b"; return 1; }
+    info "Compiling ByeDPI with $_cc (one-time, ~1 minute)..."
+    ( cd "$_d" && TMPDIR="$_b" make CC="$_cc" >"$_b/make.log" 2>&1 )
+    if [ ! -f "${_d}ciadpi" ]; then
+      warn "ByeDPI build failed. Last lines:"; tail -n 8 "$_b/make.log" 2>/dev/null
+      rm -rf "$_b"; return 1
+    fi
+    cp "${_d}ciadpi" "$DPI_BIN"; chmod 755 "$DPI_BIN"
+    rm -rf "$_b"
+  fi
+  "$DPI_BIN" --help >/dev/null 2>&1; [ $? -lt 126 ] || { warn "ciadpi does not run on this device."; rm -f "$DPI_BIN"; return 1; }
+  ok "ByeDPI installed: $DPI_BIN"
 }
 
 register_warp() {
   need_curl
+  [ -x "$SINGBOX_BIN" ] || die "sing-box is needed to create the WARP keys. Run: su -c 'sh $SELF install singbox'"
   KEYS=$("$SINGBOX_BIN" generate wg-keypair 2>/dev/null)
   PRIV_KEY=$(printf '%s\n' "$KEYS" | sed -n 's/^PrivateKey:[[:space:]]*//p')
   PUB_KEY=$(printf '%s\n' "$KEYS" | sed -n 's/^PublicKey:[[:space:]]*//p')
@@ -269,7 +420,7 @@ register_warp() {
     CLIENT_IPV4=$(printf '%s' "$RES" | grep -o '"v4":"172\.[^"]*"' | head -n1 | cut -d'"' -f4)
     [ -n "$CLIENT_IPV4" ] && break
   done
-  [ -n "$CLIENT_IPV4" ] || die "WARP registration failed (API unreachable or rate-limited). Try again later."
+  [ -n "$CLIENT_IPV4" ] || die "WARP registration failed (API unreachable or rate-limited). Try again later (or use Wi-Fi / another network)."
 
   PEER_PUB=$(printf '%s' "$RES" | grep -o '"public_key":"[^"]*"' | head -n1 | cut -d'"' -f4)
   CLIENT_ID=$(printf '%s' "$RES" | grep -o '"client_id":"[^"]*"' | head -n1 | cut -d'"' -f4)
@@ -295,31 +446,66 @@ EOF
   ok "WARP account saved to $CRED_FILE (IP: $CLIENT_IPV4)"
 }
 
-install_core() {
-  info "Installing Root Network Unblocker v$VERSION..."
-  if [ ! -x "$SINGBOX_BIN" ] || [ -n "$FORCE" ]; then download_core; else ok "Core already present (use FORCE=1 to re-download)."; fi
+migrate_creds() {
   if [ ! -f "$CRED_FILE" ] && [ -f "$OLD_CRED_FILE" ]; then
     mkdir -p "$(dirname "$CRED_FILE")"; cp "$OLD_CRED_FILE" "$CRED_FILE"; chmod 600 "$CRED_FILE"
     ok "Migrated old credentials to $CRED_FILE"
   fi
-  if [ ! -f "$CRED_FILE" ]; then register_warp; else ok "WARP credentials already exist (use 'renew' to create new ones)."; fi
-  info "Next: su -c 'sh $SELF all on'  (or: warp on / proxy on)"
+}
+
+# install [all|singbox|xray|byedpi|wireproxy|warp]
+install_cmd() {
+  _what="${1:-all}"
+  mkdir -p "$WORK_DIR" && chmod 700 "$WORK_DIR"
+  info "Installing Root Network Unblocker v$VERSION ($_what)..."
+  case "$_what" in
+    all|"")
+      [ -x "$SINGBOX_BIN" ] && [ -z "$FORCE" ] || download_singbox
+      migrate_creds
+      [ -f "$CRED_FILE" ] || register_warp
+      if [ ! -x "$XRAY_BIN" ] || [ -n "$FORCE" ]; then download_xray || warn "Xray-core NOT installed - 'xray on' will not work until: su -c 'sh $SELF install xray'"; fi
+      if [ ! -x "$WP_BIN" ] || [ -n "$FORCE" ]; then download_wireproxy || warn "wireproxy NOT installed - retry: su -c 'sh $SELF install wireproxy'"; fi
+      if [ ! -x "$DPI_BIN" ] || [ -n "$FORCE" ]; then install_byedpi || warn "ByeDPI NOT installed - 'dpi on' will not work until: su -c 'sh $SELF install byedpi'"; fi
+      ;;
+    singbox|sing-box) download_singbox ;;
+    xray)             download_xray || die "Xray-core installation failed." ;;
+    byedpi|dpi)       install_byedpi || die "ByeDPI installation failed." ;;
+    wireproxy|wp)     download_wireproxy || die "wireproxy installation failed." ;;
+    warp)             migrate_creds
+                      if [ -f "$CRED_FILE" ] && [ -z "$FORCE" ]; then ok "WARP account already exists (use 'renew' to create a new one)."; else register_warp; fi ;;
+    *) die "Usage: install [all|singbox|xray|byedpi|wireproxy|warp]" ;;
+  esac
+  say ""
+  say "${CYAN}Installed components:${NC}"
+  for _p in "sing-box:$SINGBOX_BIN" "Xray-core:$XRAY_BIN" "ByeDPI:$DPI_BIN" "wireproxy:$WP_BIN"; do
+    if [ -x "${_p#*:}" ]; then ok "${_p%%:*}"; else warn "${_p%%:*}  (not installed)"; fi
+  done
+  if [ -f "$CRED_FILE" ]; then ok "WARP account"; else warn "WARP account  (not created)"; fi
+  info "Next: su -c 'sh $SELF warp on'  |  dpi on  |  xray set  |  proxy set  |  wireproxy on"
 }
 
 renew_warp() {
-  [ -x "$SINGBOX_BIN" ] || die "Core not installed. Run 'install' first."
+  [ -x "$SINGBOX_BIN" ] || die "sing-box is not installed. Run 'install' first."
   is_running && stop_bypass
-  rm -f "$CRED_FILE"
+  rm -f "$CRED_FILE" "$WARP_OK_FILE"
   register_warp
 }
 
-# ---------------------------------------------------------------- config
+# make sure one component is present before it is used (installs it when missing)
+ensure_bin() {
+  case "$1" in
+    singbox)   [ -x "$SINGBOX_BIN" ] || { warn "sing-box not installed yet - installing it first."; download_singbox; } ;;
+    xray)      [ -x "$XRAY_BIN" ]    || { warn "Xray-core not installed yet - installing it first."; download_xray || die "Xray-core is required. Run: su -c 'sh $SELF install xray'"; } ;;
+    wireproxy) [ -x "$WP_BIN" ]      || { warn "wireproxy not installed yet - installing it first."; download_wireproxy || die "wireproxy is required. Run: su -c 'sh $SELF install wireproxy'"; } ;;
+    byedpi)    [ -x "$DPI_BIN" ]     || { warn "ByeDPI not installed yet - installing it first."; install_byedpi || die "ByeDPI is required. Run: su -c 'sh $SELF install byedpi'"; } ;;
+  esac
+}
+
+# ---------------------------------------------------------------- WARP credentials
 
 load_creds() {
-  if [ ! -f "$CRED_FILE" ] && [ -f "$OLD_CRED_FILE" ]; then
-    cp "$OLD_CRED_FILE" "$CRED_FILE" && chmod 600 "$CRED_FILE"
-  fi
-  # first use of WARP on a device that only ran proxy mode so far: register now
+  migrate_creds
+  # first use of WARP on a device that only ran another mode so far: register now
   if [ ! -f "$CRED_FILE" ]; then
     info "No WARP account yet - registering one..."
     register_warp
@@ -335,6 +521,252 @@ load_creds() {
     || die "WARP credentials are corrupted. Run: su -c 'sh $SELF renew'"
   printf '%s' "$RESERVED" | grep -Eq '^[0-9]+,[0-9]+,[0-9]+$' || RESERVED=""
 }
+
+# ---------------------------------------------------------------- Xray-core: share link -> config
+
+# %XX -> byte (no external tools, works in mksh)
+urldecode() {
+  _in="$1"; _out=""
+  while [ -n "$_in" ]; do
+    case "$_in" in
+      %[0-9A-Fa-f][0-9A-Fa-f]*)
+        _hex=${_in#%}; _hex=${_hex%"${_hex#??}"}
+        _in=${_in#???}
+        _out="$_out$(printf "\\$(printf '%03o' "$((0x$_hex))")")" ;;
+      *) _ch=${_in%"${_in#?}"}; _out="$_out$_ch"; _in=${_in#?} ;;
+    esac
+  done
+  printf '%s' "$_out"
+}
+
+# url-safe / unpadded base64 -> text
+b64d() {
+  _s=$(printf '%s' "$1" | tr '_-' '/+' | tr -d '=\r\n ')
+  case $(( ${#_s} % 4 )) in 2) _s="$_s==" ;; 3) _s="$_s=" ;; esac
+  printf '%s' "$_s" | base64 -d 2>/dev/null
+}
+
+qget()  { printf '%s' "$X_QUERY" | tr '&' '\n' | sed -n "s/^$1=//p" | head -n 1; }
+qgetd() { urldecode "$(qget "$1")"; }
+jget()  { printf '%s' "$_J" | grep -Eo "\"$1\"[[:space:]]*:[[:space:]]*(\"[^\"]*\"|[0-9]+)" | head -n 1 | sed 's/^[^:]*:[[:space:]]*//; s/^"//; s/"$//'; }
+
+split_hostport() {
+  case "$1" in
+    \[*\]:*) X_HOST=${1%%\]*}; X_HOST=${X_HOST#\[}; X_PORT=${1##*:} ;;
+    *)       X_HOST=${1%:*};   X_PORT=${1##*:} ;;
+  esac
+}
+
+# parse_link <vless|vmess|trojan|ss link>  -> X_* variables. Returns 1 when it cannot be used.
+parse_link() {
+  X_PROTO=""; X_HOST=""; X_PORT=""; X_ID=""; X_NET="tcp"; X_SEC=""; X_SNI=""; X_FP=""; X_ALPN=""
+  X_FLOW=""; X_PBK=""; X_SID=""; X_SPX=""; X_PATH=""; X_HOSTHDR=""; X_SVC=""; X_MODE=""; X_METHOD=""
+  X_QUERY=""; X_NAME=""
+  _l=$(printf '%s' "$1" | tr -d '\r\n ')
+  X_PROTO=${_l%%://*}
+  case "$X_PROTO" in vless|vmess|trojan|ss) ;; *) return 1 ;; esac
+  _b=${_l#*://}
+  case "$_b" in *#*) X_NAME=$(urldecode "${_b#*#}"); _b=${_b%%#*} ;; esac
+  case "$X_PROTO" in
+    vmess)
+      _J=$(b64d "$_b")
+      [ -n "$_J" ] || return 1
+      X_HOST=$(jget add); X_PORT=$(jget port | tr -cd '0-9'); X_ID=$(jget id)
+      X_NET=$(jget net); [ -n "$X_NET" ] || X_NET="tcp"
+      X_HOSTHDR=$(jget host); X_PATH=$(jget path); X_SNI=$(jget sni); X_FP=$(jget fp); X_ALPN=$(jget alpn)
+      case "$(jget tls)" in tls) X_SEC="tls" ;; *) X_SEC="none" ;; esac
+      [ "$X_NET" = "grpc" ] && X_SVC="$X_PATH"
+      ;;
+    ss)
+      case "$_b" in *\?*) X_QUERY=${_b#*\?}; _b=${_b%%\?*} ;; esac
+      _b=${_b%/}
+      case "$_b" in
+        *@*) _ui=${_b%@*}; _hp=${_b##*@}
+             case "$_ui" in *:*) _cred=$(urldecode "$_ui") ;; *) _cred=$(b64d "$_ui") ;; esac ;;
+        *)   _dec=$(b64d "$_b"); _cred=${_dec%@*}; _hp=${_dec##*@} ;;
+      esac
+      X_METHOD=${_cred%%:*}; X_ID=${_cred#*:}
+      split_hostport "$_hp"
+      X_NET="tcp"; X_SEC="none"
+      ;;
+    vless|trojan)
+      _ui=${_b%%@*}; _rest=${_b#*@}
+      case "$_rest" in *\?*) X_QUERY=${_rest#*\?}; _rest=${_rest%%\?*} ;; esac
+      _rest=${_rest%/}
+      X_ID=$(urldecode "$_ui")
+      split_hostport "$_rest"
+      X_NET=$(qget type); [ -n "$X_NET" ] || X_NET="tcp"
+      X_SEC=$(qget security)
+      [ -n "$X_SEC" ] || { [ "$X_PROTO" = "trojan" ] && X_SEC="tls" || X_SEC="none"; }
+      X_SNI=$(qgetd sni); [ -n "$X_SNI" ] || X_SNI=$(qgetd peer)
+      X_FP=$(qget fp); X_ALPN=$(qgetd alpn); X_FLOW=$(qget flow)
+      X_PBK=$(qgetd pbk); X_SID=$(qgetd sid); X_SPX=$(qgetd spx)
+      X_PATH=$(qgetd path); X_HOSTHDR=$(qgetd host); X_SVC=$(qgetd serviceName); X_MODE=$(qget mode)
+      ;;
+  esac
+  [ -n "$X_HOST" ] && [ -n "$X_ID" ] && valid_port "$X_PORT" || return 1
+  printf '%s' "$X_HOST" | grep -Eq '^[A-Za-z0-9.:-]+$' || return 1
+  [ "$X_PROTO" = "ss" ] && { [ -n "$X_METHOD" ] || return 1; }
+  return 0
+}
+
+# first IPv4 of a host name, asked over DNS-over-HTTPS by IP (works even when the ISP poisons DNS)
+doh_resolve() {
+  for _u in "https://1.1.1.1/dns-query?name=$1&type=A" "https://8.8.8.8/resolve?name=$1&type=A"; do
+    _r=$(curl -4 -s --connect-timeout 5 --max-time 8 -H 'accept: application/dns-json' "$_u" 2>/dev/null)
+    _ip=$(printf '%s' "$_r" | grep -Eo '"data":"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | head -n1 | cut -d'"' -f4)
+    [ -n "$_ip" ] && { printf '%s' "$_ip"; return 0; }
+  done
+  return 1
+}
+
+# xray_build_config: writes $XRAY_CONF_OUT, sets X_SERVER_IP (for the routing rule) and XRAY_PORT
+xray_build_config() {
+  X_SERVER_IP=""
+  XRAY_PORT="${XRAY_PORT:-10808}"
+  if [ -n "$XRAY_CONFIG" ]; then
+    [ -f "$XRAY_CONFIG" ] || die "XRAY_CONFIG file not found: $XRAY_CONFIG"
+    ( umask 077; cp "$XRAY_CONFIG" "$XRAY_CONF_OUT" )
+    warn "Using your own Xray config: it must contain a SOCKS inbound on 127.0.0.1:$XRAY_PORT."
+    return 0
+  fi
+  [ -n "$XRAY_LINK" ] || die "No Xray server saved. Run: su -c 'sh $SELF xray set'"
+  parse_link "$XRAY_LINK" || die "The saved Xray link is not valid. Use vless:// vmess:// trojan:// or ss:// (run: xray set)."
+
+  X_ORIG="$X_HOST"; X_ADDR="$X_HOST"; _sockopt=""
+  if ! is_ip "$X_HOST" && ! printf '%s' "$X_HOST" | grep -q ':'; then
+    if _ip=$(doh_resolve "$X_HOST"); then
+      X_ADDR="$_ip"; X_SERVER_IP="$_ip"
+      info "Server $X_HOST -> $_ip"
+    else
+      warn "Could not resolve $X_HOST in advance - Xray will resolve it itself."
+      _sockopt=", \"sockopt\": { \"domainStrategy\": \"UseIPv4\" }"
+    fi
+  elif is_ip "$X_HOST"; then
+    X_SERVER_IP="$X_HOST"
+  fi
+
+  # transport
+  _ss="\"network\": \"$X_NET\""
+  case "$X_NET" in
+    tcp|raw) _ss="\"network\": \"tcp\"" ;;
+    ws)  _h=""; [ -n "$X_HOSTHDR" ] && _h=", \"headers\": { \"Host\": \"$(json_esc "$X_HOSTHDR")\" }"
+         _ss="$_ss, \"wsSettings\": { \"path\": \"$(json_esc "${X_PATH:-/}")\"$_h }" ;;
+    grpc) _mm="false"; [ "$X_MODE" = "multi" ] && _mm="true"
+          _ss="$_ss, \"grpcSettings\": { \"serviceName\": \"$(json_esc "$X_SVC")\", \"multiMode\": $_mm }" ;;
+    httpupgrade) _ss="$_ss, \"httpupgradeSettings\": { \"path\": \"$(json_esc "${X_PATH:-/}")\", \"host\": \"$(json_esc "$X_HOSTHDR")\" }" ;;
+    xhttp|splithttp) _ss="\"network\": \"xhttp\", \"xhttpSettings\": { \"path\": \"$(json_esc "${X_PATH:-/}")\", \"host\": \"$(json_esc "$X_HOSTHDR")\", \"mode\": \"${X_MODE:-auto}\" }" ;;
+    *) die "Unsupported transport '$X_NET' (supported: tcp, ws, grpc, httpupgrade, xhttp)." ;;
+  esac
+  # security
+  case "$X_SEC" in
+    tls)
+      [ -n "$X_SNI" ] || X_SNI="${X_HOSTHDR:-$X_ORIG}"
+      _al=""
+      [ -n "$X_ALPN" ] && _al=", \"alpn\": [$(printf '%s' "$X_ALPN" | sed 's/[^,][^,]*/"&"/g')]"
+      _ss="$_ss, \"security\": \"tls\", \"tlsSettings\": { \"serverName\": \"$(json_esc "$X_SNI")\", \"fingerprint\": \"${X_FP:-chrome}\"$_al }" ;;
+    reality)
+      [ -n "$X_SNI" ] || X_SNI="$X_ORIG"
+      [ -n "$X_PBK" ] || die "REALITY link without a public key (pbk)."
+      _ss="$_ss, \"security\": \"reality\", \"realitySettings\": { \"serverName\": \"$(json_esc "$X_SNI")\", \"fingerprint\": \"${X_FP:-chrome}\", \"publicKey\": \"$(json_esc "$X_PBK")\", \"shortId\": \"$(json_esc "$X_SID")\", \"spiderX\": \"$(json_esc "$X_SPX")\" }" ;;
+    none|"") _ss="$_ss, \"security\": \"none\"" ;;
+    *) die "Unsupported security '$X_SEC' (supported: none, tls, reality)." ;;
+  esac
+  _ss="$_ss$_sockopt"
+
+  # outbound
+  _A=$(json_esc "$X_ADDR"); _I=$(json_esc "$X_ID")
+  case "$X_PROTO" in
+    vless)
+      _fl=""; [ -n "$X_FLOW" ] && _fl=", \"flow\": \"$(json_esc "$X_FLOW")\""
+      X_OUT="{ \"protocol\": \"vless\", \"tag\": \"proxy\", \"settings\": { \"vnext\": [ { \"address\": \"$_A\", \"port\": $X_PORT, \"users\": [ { \"id\": \"$_I\", \"encryption\": \"none\"$_fl } ] } ] }, \"streamSettings\": { $_ss } }" ;;
+    vmess)
+      X_OUT="{ \"protocol\": \"vmess\", \"tag\": \"proxy\", \"settings\": { \"vnext\": [ { \"address\": \"$_A\", \"port\": $X_PORT, \"users\": [ { \"id\": \"$_I\", \"alterId\": 0, \"security\": \"auto\" } ] } ] }, \"streamSettings\": { $_ss } }" ;;
+    trojan)
+      X_OUT="{ \"protocol\": \"trojan\", \"tag\": \"proxy\", \"settings\": { \"servers\": [ { \"address\": \"$_A\", \"port\": $X_PORT, \"password\": \"$_I\" } ] }, \"streamSettings\": { $_ss } }" ;;
+    ss)
+      X_OUT="{ \"protocol\": \"shadowsocks\", \"tag\": \"proxy\", \"settings\": { \"servers\": [ { \"address\": \"$_A\", \"port\": $X_PORT, \"method\": \"$(json_esc "$X_METHOD")\", \"password\": \"$_I\" } ] }, \"streamSettings\": { $_ss } }" ;;
+  esac
+
+  ( umask 077
+    cat > "$XRAY_CONF_OUT" <<EOF
+{
+  "log": { "loglevel": "warning" },
+  "dns": { "servers": [ "1.1.1.1", "8.8.8.8" ], "queryStrategy": "UseIPv4" },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": $XRAY_PORT,
+      "protocol": "socks",
+      "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" }
+    }
+  ],
+  "outbounds": [
+    $X_OUT,
+    { "protocol": "freedom", "tag": "direct" }
+  ]
+}
+EOF
+  )
+}
+
+xray_summary() {
+  if [ -n "$XRAY_CONFIG" ]; then printf 'config file %s' "$XRAY_CONFIG"; return 0; fi
+  [ -n "$XRAY_LINK" ] || { printf 'none'; return 0; }
+  if parse_link "$XRAY_LINK"; then
+    printf '%s://%s:%s (%s%s)' "$X_PROTO" "$X_HOST" "$X_PORT" "$X_NET" "${X_SEC:+/$X_SEC}"
+  else
+    printf 'saved link is invalid'
+  fi
+}
+
+# interactive: paste a link (or a path to an Xray .json) and save it
+xray_wizard() {
+  say "${CYAN}--- Xray-core server ---${NC}"
+  say "Paste a vless:// vmess:// trojan:// ss:// link, or the full path of an Xray .json config."
+  while :; do
+    ask _x "Link / path: "
+    [ -n "$_x" ] || { warn "Nothing entered."; continue; }
+    if [ -f "$_x" ]; then
+      conf_del 'XRAY_(LINK|CONFIG)'; conf_put XRAY_CONFIG "$_x"
+      XRAY_CONFIG="$_x"; XRAY_LINK=""
+      ok "Saved Xray config file: $_x"; return 0
+    fi
+    if parse_link "$_x"; then
+      conf_del 'XRAY_(LINK|CONFIG)'; conf_put XRAY_LINK "$_x"
+      XRAY_LINK="$_x"; XRAY_CONFIG=""
+      ok "Saved: $(xray_summary)"; return 0
+    fi
+    warn "That is not a valid vless:// vmess:// trojan:// ss:// link (or the file does not exist)."
+  done
+}
+
+# ---------------------------------------------------------------- wireproxy (WARP in userspace) config
+
+wp_write_config() {
+  load_creds
+  ( umask 077
+    cat > "$WP_CONF_OUT" <<EOF
+[Interface]
+Address = $CLIENT_IPV4/32
+PrivateKey = $PRIV_KEY
+DNS = 1.1.1.1
+MTU = 1280
+
+[Peer]
+PublicKey = $PEER_PUB
+Endpoint = $WARP_ENDPOINT:$WARP_PORT
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+
+[Socks5]
+BindAddress = 127.0.0.1:$WP_PORT
+EOF
+  )
+}
+
+# ---------------------------------------------------------------- sing-box config
 
 wg_outbound() {
   RES_LINE=""
@@ -396,6 +828,23 @@ proxy_outbound() {
 EOF
 }
 
+# local SOCKS5 server of ByeDPI / Xray-core / wireproxy; sing-box sends the whole tunnel into it
+helper_outbound() {
+  NET_LINE=""
+  [ "$MODE" != "xray" ] && NET_LINE='"network": "tcp",'     # ByeDPI and wireproxy carry TCP only
+  cat <<EOF
+{
+  "type": "socks",
+  "tag": "helper-out",
+  $NET_LINE
+  "bind_interface": "lo",
+  "server": "127.0.0.1",
+  "server_port": $HELPER_PORT,
+  "version": "5"
+}
+EOF
+}
+
 validate_proxy() {
   [ -n "$PROXY_IP" ] || [ -n "$PROXY_PORT" ] || return 1      # no proxy requested
   [ -n "$PROXY_IP" ] && [ -n "$PROXY_PORT" ] || die "Both proxy IP and port are required."
@@ -414,8 +863,13 @@ validate_proxy() {
   return 0
 }
 
+is_helper_mode() { case "$1" in dpi|xray|wireproxy) return 0 ;; esac; return 1; }
+
 build_config() {
   DNS_RULES=""
+  PRE_RULES=""
+  POST_RULES=""
+  FIND_PROC="false"
   case "$MODE" in
     warp)
       load_creds
@@ -445,6 +899,36 @@ build_config() {
         DNS_RULES="\"rules\": [ { \"domain\": [\"$(json_esc "$PROXY_IP")\"], \"server\": \"boot-dns\" } ],"
       fi
       ;;
+    dpi|xray|wireproxy)
+      OUTBOUNDS="$(helper_outbound)"
+      FINAL_TAG="helper-out"
+      FIND_PROC="true"
+      # The helper's OWN connections must leave directly, otherwise they would loop back into the tunnel.
+      PRE_RULES='{ "process_name": ["ciadpi", "xray", "wireproxy"], "outbound": "direct" },
+      '
+      case "$MODE" in
+        dpi)
+          # DNS over HTTPS through ByeDPI (ISPs often poison plain DNS); QUIC is blocked so apps fall back to TCP
+          DNS_SERVER="{ \"tag\": \"cf-dns\", \"address\": \"${DOH_URL:-https://1.1.1.1/dns-query}\", \"detour\": \"helper-out\" }"
+          POST_RULES=',
+      { "network": "udp", "port": 443, "outbound": "block" },
+      { "network": "udp", "outbound": "direct" }'
+          ;;
+        wireproxy)
+          DNS_SERVER='{ "tag": "cf-dns", "address": "tcp://1.1.1.1", "detour": "helper-out" }'
+          POST_RULES=',
+      { "network": "udp", "port": 443, "outbound": "block" },
+      { "network": "udp", "outbound": "direct" }'
+          ;;
+        xray)
+          DNS_SERVER='{ "tag": "cf-dns", "address": "tcp://1.1.1.1", "detour": "helper-out" }'
+          if [ -n "$X_SERVER_IP" ]; then
+            PRE_RULES="$PRE_RULES{ \"ip_cidr\": [\"$X_SERVER_IP/32\"], \"outbound\": \"direct\" },
+      "
+          fi
+          ;;
+      esac
+      ;;
     *) die "Internal error: unknown mode '$MODE'." ;;
   esac
 
@@ -472,14 +956,17 @@ build_config() {
   "outbounds": [
     $OUTBOUNDS,
     { "type": "direct", "tag": "direct" },
+    { "type": "block", "tag": "block" },
     { "type": "dns", "tag": "dns-out" }
   ],
   "route": {
     "auto_detect_interface": true,
+    "find_process": $FIND_PROC,
     "final": "$FINAL_TAG",
     "rules": [
-      { "protocol": "dns", "outbound": "dns-out" },
-      { "port": 53, "outbound": "dns-out" }
+      $PRE_RULES{ "protocol": "dns", "outbound": "dns-out" },
+      { "port": 53, "outbound": "dns-out" },
+      { "ip_is_private": true, "outbound": "direct" }$POST_RULES
     ]
   }
 }
@@ -609,19 +1096,22 @@ cleanup_leftovers() {
   return 0
 }
 
-# ---------------------------------------------------------------- core process / WARP endpoint search
+# ---------------------------------------------------------------- core + helper processes
+
 # Many ISPs block UDP 2408 or some Cloudflare IPs. We try several endpoint:port pairs and keep the first
 # one that really passes traffic through WARP (checked with warp=on in Cloudflare's trace).
 WARP_CANDIDATES="162.159.192.1:2408 162.159.192.1:500 162.159.192.1:4500 162.159.192.1:1701 162.159.193.1:2408 162.159.195.1:500 188.114.97.1:2408 188.114.96.1:500 188.114.98.1:4500 188.114.99.1:1701 162.159.192.1:854 162.159.192.1:880 162.159.192.1:1180"
 
-# Only OUR sing-box (matched by its path) - never another app's sing-box (NekoBox, Magisk modules...)
-kill_stale() {
-  for _p in $(pidof sing-box 2>/dev/null); do
-    if [ "$(readlink "/proc/$_p/exe" 2>/dev/null)" = "$SINGBOX_BIN" ]; then
+# kill_by_path <binary path>: only processes started from OUR copy (never another app's sing-box, Xray...)
+kill_by_path() {
+  for _p in $(pidof "${1##*/}" 2>/dev/null); do
+    if [ "$(readlink "/proc/$_p/exe" 2>/dev/null)" = "$1" ]; then
       kill "$_p" 2>/dev/null; sleep 1; kill -9 "$_p" 2>/dev/null
     fi
   done
 }
+
+kill_stale() { kill_by_path "$SINGBOX_BIN"; }
 
 kill_core() {
   if [ -f "$PID_FILE" ]; then
@@ -637,9 +1127,74 @@ kill_core() {
   sleep 1
 }
 
+kill_helper() {
+  if [ -f "$HELPER_PID_FILE" ]; then
+    P=$(cat "$HELPER_PID_FILE" 2>/dev/null)
+    if [ -n "$P" ]; then
+      kill "$P" 2>/dev/null
+      i=0; while [ $i -lt 4 ] && kill -0 "$P" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+      kill -0 "$P" 2>/dev/null && kill -9 "$P" 2>/dev/null
+    fi
+    rm -f "$HELPER_PID_FILE"
+  fi
+  kill_by_path "$XRAY_BIN"; kill_by_path "$DPI_BIN"; kill_by_path "$WP_BIN"
+}
+
+helper_alive() { [ -f "$HELPER_PID_FILE" ] && kill -0 "$(cat "$HELPER_PID_FILE" 2>/dev/null)" 2>/dev/null; }
+
+emergency_restore() {
+  kill_core
+  kill_helper
+  cleanup_leftovers
+  restore_system
+  rm -f "$ACTIVE_PROXY_FILE" "$MODE_FILE"
+}
+
+# start_helper dpi|xray|wireproxy   (config for it must already exist) -> 0 when the process is alive
+start_helper() {
+  kill_helper
+  : > "$HELPER_LOG"
+  case "$1" in
+    dpi)
+      set -f
+      # shellcheck disable=SC2086
+      nohup "$DPI_BIN" --ip 127.0.0.1 --port "$DPI_PORT" ${DPI_ARGS:-$DEFAULT_DPI_ARGS} >>"$HELPER_LOG" 2>&1 &
+      echo $! > "$HELPER_PID_FILE"
+      set +f ;;
+    xray)
+      nohup "$XRAY_BIN" run -c "$XRAY_CONF_OUT" >>"$HELPER_LOG" 2>&1 &
+      echo $! > "$HELPER_PID_FILE" ;;
+    wireproxy)
+      nohup "$WP_BIN" -s -c "$WP_CONF_OUT" >>"$HELPER_LOG" 2>&1 &
+      echo $! > "$HELPER_PID_FILE" ;;
+  esac
+  sleep 2
+  helper_alive
+}
+
+# 0 when traffic really flows through the helper's local SOCKS5 port (tunnel is still OFF here, so
+# a failure cannot cut the phone's network).  Sets HP_TRACE.   probe_helper PORT [tries]
+probe_helper() {
+  _hp="$1"; _tries="${2:-3}"
+  _urls="${DPI_TEST_URL:+$DPI_TEST_URL }https://1.1.1.1/cdn-cgi/trace https://www.cloudflare.com/cdn-cgi/trace"
+  _n=0
+  while [ $_n -lt "$_tries" ]; do
+    for _u in $_urls; do
+      HP_TRACE=$(curl -4 -s --connect-timeout 6 --max-time 12 -x "socks5h://127.0.0.1:$_hp" "$_u" 2>/dev/null)
+      if [ "$_u" = "$DPI_TEST_URL" ]; then
+        [ -n "$HP_TRACE" ] && return 0
+      else
+        case "$HP_TRACE" in *ip=*) return 0 ;; esac
+      fi
+    done
+    helper_alive || return 1
+    _n=$((_n + 1)); sleep 2
+  done
+  return 1
+}
+
 # build config + start sing-box + wait for tun0. returns 0 when the process is alive.
 launch_core() {
-  cleanup_leftovers
   build_config
   CHK=$("$SINGBOX_BIN" check -c "$CONFIG_FILE" 2>&1) || { say "$CHK"; die "Config is invalid."; }
   : > "$LOG_FILE"
@@ -665,6 +1220,7 @@ probe_warp() {
   return 1
 }
 
+# WARP endpoint search through sing-box's built-in WireGuard (warp / both modes)
 find_warp_endpoint() {
   info "Searching for a WARP endpoint that works on your network (one-time, ~10 s per try)..."
   _keep_mode="$MODE"; MODE="warp"
@@ -685,13 +1241,32 @@ find_warp_endpoint() {
   return 1
 }
 
+# WARP endpoint search for wireproxy: no tunnel is needed, the phone's network is never touched
+find_wp_endpoint() {
+  info "Searching for a WARP endpoint that works with wireproxy (the network is not touched)..."
+  LAST=""; [ -s "$WARP_OK_FILE" ] && LAST=$(cat "$WARP_OK_FILE" 2>/dev/null)
+  if [ -n "$WARP_FIXED" ]; then _list="$WARP_ENDPOINT:$WARP_PORT"; else _list="$LAST $WARP_CANDIDATES"; fi
+  for c in $_list; do
+    WARP_ENDPOINT="${c%:*}"; WARP_PORT="${c##*:}"
+    info "  trying $WARP_ENDPOINT:$WARP_PORT ..."
+    wp_write_config
+    if start_helper wireproxy && probe_helper "$WP_PORT" 1; then
+      case "$HP_TRACE" in
+        *warp=on*|*warp=plus*) ok "WARP works via $WARP_ENDPOINT:$WARP_PORT"; printf '%s' "$c" > "$WARP_OK_FILE"; return 0 ;;
+      esac
+    fi
+    kill_helper
+  done
+  return 1
+}
+
 # ---------------------------------------------------------------- health checks
 
-# 0 and sets T_IP / T_LOC / T_WARP when traffic passes through the tunnel (uses IPs, no DNS needed)
+# 0 and sets T_IP / T_LOC / T_WARP when traffic passes through the tunnel (uses IPs first, no DNS needed)
 verify_tunnel() {
   _i=0
   while [ $_i -lt 3 ]; do
-    if [ $((_i % 2)) -eq 0 ]; then _h="1.1.1.1"; else _h="1.0.0.1"; fi
+    case $((_i % 3)) in 0) _h="1.1.1.1" ;; 1) _h="1.0.0.1" ;; *) _h="www.cloudflare.com" ;; esac
     TRACE=$(curl -4 -s --connect-timeout 6 --max-time 10 "https://$_h/cdn-cgi/trace" 2>/dev/null)
     case "$TRACE" in
       *ip=*)
@@ -763,6 +1338,7 @@ rollback_start() {
     return 1
   fi
   say "--- last log lines ---"; tail -n 15 "$LOG_FILE" 2>/dev/null
+  is_helper_mode "$MODE" && { say "--- helper log ---"; tail -n 10 "$HELPER_LOG" 2>/dev/null; }
   stop_bypass
   warn "Start failed - your normal network is back. For details run: su -c 'sh $SELF doctor'"
   return 1
@@ -802,29 +1378,66 @@ handle_no_traffic() {
         fi
       fi
       ;;
+    dpi|xray|wireproxy)
+      warn "The helper works on its own, but nothing passes once the whole device is routed into it."
+      warn "Most likely the helper's own traffic loops back into the tunnel (process matching). Run: su -c 'sh $SELF doctor'"
+      ;;
     *) warn "No traffic passes through WARP." ;;
   esac
   rollback_start
 }
 
-# MODE: warp | proxy | both | "" (auto: plain 'start' -> asks about a proxy)
+# prepare the local helper (ByeDPI / Xray-core / wireproxy) BEFORE the network is touched
+prepare_helper() {
+  case "$MODE" in
+    dpi)
+      ensure_bin byedpi
+      HELPER_PORT="$DPI_PORT"
+      STARTING=1; trap 'die "Interrupted."' INT TERM
+      info "Starting ByeDPI (${DPI_ARGS:-$DEFAULT_DPI_ARGS})..."
+      start_helper dpi || { tail -n 8 "$HELPER_LOG" 2>/dev/null; die "ByeDPI did not start."; }
+      info "Checking that traffic passes through ByeDPI..."
+      probe_helper "$HELPER_PORT" 3 || { tail -n 8 "$HELPER_LOG" 2>/dev/null; die "ByeDPI runs but no traffic passes (is the internet up? try another DPI_ARGS)."; }
+      ok "ByeDPI works."
+      ;;
+    xray)
+      ensure_bin xray
+      XRAY_PORT="${XRAY_PORT:-10808}"
+      HELPER_PORT="$XRAY_PORT"
+      xray_build_config
+      _t=$("$XRAY_BIN" run -test -c "$XRAY_CONF_OUT" 2>&1) || {
+        case "$_t" in *"not defined"*|*"unknown"*) ;; *) say "$_t"; die "Xray-core rejected the config." ;; esac
+      }
+      STARTING=1; trap 'die "Interrupted."' INT TERM
+      info "Starting Xray-core: $(xray_summary)"
+      start_helper xray || { tail -n 8 "$HELPER_LOG" 2>/dev/null; die "Xray-core did not start."; }
+      info "Checking that traffic passes through your server..."
+      probe_helper "$HELPER_PORT" 3 || { tail -n 8 "$HELPER_LOG" 2>/dev/null; die "Xray-core runs but no traffic passes (server down / blocked / wrong link)."; }
+      ok "Xray-core works."
+      ;;
+    wireproxy)
+      ensure_bin wireproxy
+      HELPER_PORT="$WP_PORT"
+      STARTING=1; trap 'die "Interrupted."' INT TERM
+      find_wp_endpoint || { tail -n 8 "$HELPER_LOG" 2>/dev/null; die "No WARP endpoint works from this network (WARP may be blocked by your ISP). Try Wi-Fi instead of mobile data (or the reverse), 'renew', or the 'warp' / 'dpi' modes."; }
+      ;;
+  esac
+}
+
+# MODE: warp | proxy | both | dpi | xray | wireproxy | "" (auto: plain 'start' -> asks about a proxy)
 start_bypass() {
-  if [ ! -x "$SINGBOX_BIN" ]; then
-    warn "Core not installed yet - installing first."
-    if [ "$MODE" = "proxy" ]; then download_core; else install_core; fi
-  fi
-  [ -x "$SINGBOX_BIN" ] || die "Core not installed."
-  if is_running; then warn "Already running (mode: $(current_mode)). Use 'warp|proxy|all on' to switch, or 'stop'."; return 0; fi
+  ensure_bin singbox
+  if is_running; then warn "Already running (mode: $(current_mode)). Use 'warp|proxy|all|dpi|xray|wireproxy on' to switch, or 'stop'."; return 0; fi
 
   case "$MODE" in
-    warp)       clear_proxy_vars ;;
-    proxy|both) ensure_proxy ;;
-    *)          maybe_ask_proxy
-                if [ -n "$PROXY_IP" ]; then MODE="both"; else MODE="warp"; fi ;;
+    warp|dpi|xray|wireproxy) clear_proxy_vars ;;
+    proxy|both)              ensure_proxy ;;
+    *)                       maybe_ask_proxy
+                             if [ -n "$PROXY_IP" ]; then MODE="both"; else MODE="warp"; fi ;;
   esac
-  if [ "$MODE" != "warp" ]; then
-    validate_proxy || die "No proxy configured. Run: su -c 'sh $SELF proxy set'"
-  fi
+  case "$MODE" in
+    proxy|both) validate_proxy || die "No proxy configured. Run: su -c 'sh $SELF proxy set'" ;;
+  esac
 
   # Proxy-only: check BEFORE touching the network whether the proxy answers directly.
   # (Some ISPs block the direct connection, while the same proxy works through WARP.)
@@ -841,6 +1454,11 @@ start_bypass() {
     fi
   fi
 
+  if is_helper_mode "$MODE"; then
+    prepare_helper
+  fi
+  STARTING=1; trap 'die "Interrupted."' INT TERM
+
   build_config
   info "Validating config..."
   CHK=$("$SINGBOX_BIN" check -c "$CONFIG_FILE" 2>&1) || { say "$CHK"; die "Config is invalid."; }
@@ -848,49 +1466,56 @@ start_bypass() {
   save_state
   block_ipv6
 
-  if [ "$MODE" != "proxy" ] && [ -z "$WARP_FIXED" ]; then
-    if ! find_warp_endpoint; then
-      cleanup_leftovers
-      restore_system
-      say "--- last log lines ---"; tail -n 15 "$LOG_FILE" 2>/dev/null
-      die "No WARP endpoint is reachable from this network (WARP may be blocked by your ISP). Network restored.
-    Try: Wi-Fi instead of mobile data (or the reverse), 'renew', TUN_STACK=gvisor, or proxy-only mode."
-    fi
-    [ -f "$WARP_OK_FILE" ] && { c=$(cat "$WARP_OK_FILE"); WARP_ENDPOINT="${c%:*}"; WARP_PORT="${c##*:}"; }
-  fi
+  case "$MODE" in warp|both)
+    if [ -z "$WARP_FIXED" ]; then
+      if ! find_warp_endpoint; then
+        say "--- last log lines ---"; tail -n 15 "$LOG_FILE" 2>/dev/null
+        die "No WARP endpoint is reachable from this network (WARP may be blocked by your ISP).
+    Try: Wi-Fi instead of mobile data (or the reverse), 'renew', TUN_STACK=gvisor, or the proxy / dpi modes."
+      fi
+      [ -f "$WARP_OK_FILE" ] && { c=$(cat "$WARP_OK_FILE"); WARP_ENDPOINT="${c%:*}"; WARP_PORT="${c##*:}"; }
+    fi ;;
+  esac
 
   case "$MODE" in
-    warp)  info "Starting tunnel: device -> WARP -> internet" ;;
-    proxy) info "Starting tunnel: device -> proxy -> internet" ;;
-    both)  info "Starting tunnel: device -> WARP -> proxy -> internet" ;;
+    warp)      info "Starting tunnel: device -> WARP -> internet" ;;
+    proxy)     info "Starting tunnel: device -> proxy -> internet" ;;
+    both)      info "Starting tunnel: device -> WARP -> proxy -> internet" ;;
+    dpi)       info "Starting tunnel: device -> ByeDPI -> internet" ;;
+    xray)      info "Starting tunnel: device -> Xray-core -> internet" ;;
+    wireproxy) info "Starting tunnel: device -> wireproxy (WARP) -> internet" ;;
   esac
   launch_core
 
   if ! is_running; then
-    rm -f "$PID_FILE"
-    kill_stale
-    cleanup_leftovers
-    restore_system
     say "--- last log lines ---"; tail -n 15 "$LOG_FILE" 2>/dev/null
-    die "sing-box failed to start. Network restored."
+    die "sing-box failed to start."
   fi
 
   apply_private_dns
 
   printf '%s' "$MODE" > "$MODE_FILE"
-  if [ "$MODE" != "warp" ] && [ -n "$PROXY_IP" ]; then proxy_summary > "$ACTIVE_PROXY_FILE"; else rm -f "$ACTIVE_PROXY_FILE"; fi
+  if [ "$MODE" = "proxy" ] || [ "$MODE" = "both" ]; then proxy_summary > "$ACTIVE_PROXY_FILE"; else rm -f "$ACTIVE_PROXY_FILE"; fi
 
   if ! verify_tunnel; then
+    STARTING=""; trap - INT TERM
     handle_no_traffic
     return $?
   fi
+  STARTING=""; trap - INT TERM
 
   case "$MODE" in
     warp) ok "Tunnel is up (mode: warp). IP: $T_IP  Country: $T_LOC  WARP: $T_WARP" ;;
+    wireproxy) ok "Tunnel is up (mode: wireproxy). IP: $T_IP  Country: $T_LOC  WARP: $T_WARP" ;;
+    dpi)  ok "Tunnel is up (mode: dpi). IP: $T_IP  Country: $T_LOC  (your own IP - ByeDPI only defeats the ISP block, it does not hide you)" ;;
+    xray) ok "Tunnel is up (mode: xray). Exit IP: $T_IP  Country: $T_LOC" ;;
     *)    ok "Tunnel is up (mode: $MODE). Exit IP: $T_IP  Country: $T_LOC  (WARP: $T_WARP - 'off' is expected here, the exit is the proxy)" ;;
   esac
   [ "$MODE" = "both" ]  && ok "Chain: device -> WARP -> $(proxy_summary)"
   [ "$MODE" = "proxy" ] && ok "Path: device -> $(proxy_summary)"
+  [ "$MODE" = "xray" ]  && ok "Path: device -> $(xray_summary)"
+  [ "$MODE" = "dpi" ]   && info "UDP (except QUIC) goes out directly; QUIC is blocked so browsers fall back to TCP."
+  [ "$MODE" = "wireproxy" ] && info "wireproxy carries TCP only: UDP (except QUIC) goes out directly, outside WARP."
 
   if dns_ready; then
     ok "DNS works: names resolve through the tunnel."
@@ -904,13 +1529,14 @@ start_bypass() {
 stop_bypass() {
   info "Stopping tunnel..."
   kill_core
+  kill_helper
   cleanup_leftovers
   restore_system
   rm -f "$ACTIVE_PROXY_FILE" "$MODE_FILE"
   say "${RED}[-] Stopped. Network restored to previous settings.${NC}"
 }
 
-# switch_mode warp|proxy|both : start it, or restart if another mode is running
+# switch_mode warp|proxy|both|dpi|xray|wireproxy : start it, or restart if another mode is running
 switch_mode() {
   NEW="$1"
   if is_running; then
@@ -921,21 +1547,31 @@ switch_mode() {
   start_bypass
 }
 
+mode_label() {
+  case "$1" in
+    warp) printf 'WARP only' ;; proxy) printf 'proxy only' ;; both) printf 'WARP + proxy' ;;
+    dpi) printf 'ByeDPI (anti-DPI)' ;; xray) printf 'Xray-core' ;; wireproxy) printf 'wireproxy (WARP, userspace)' ;;
+    *) printf 'unknown' ;;
+  esac
+}
+
 check_status() {
   if is_running; then
     ok "Status: RUNNING (PID $(cat "$PID_FILE"))"
-    case "$(current_mode)" in
-      warp)  info "Mode      : WARP only" ;;
-      proxy) info "Mode      : proxy only" ;;
-      both)  info "Mode      : WARP + proxy" ;;
-      *)     info "Mode      : unknown" ;;
-    esac
+    _m=$(current_mode)
+    info "Mode      : $(mode_label "$_m")"
+    if is_helper_mode "$_m"; then
+      if helper_alive; then info "Helper    : running (PID $(cat "$HELPER_PID_FILE"))"
+      else warn "Helper    : NOT running - traffic is blocked. Run: su -c 'sh $SELF restart'"; fi
+    fi
     TRACE=$(curl -4 -s --connect-timeout 6 --max-time 10 https://1.1.1.1/cdn-cgi/trace 2>/dev/null)
+    [ -n "$TRACE" ] || TRACE=$(curl -4 -s --connect-timeout 6 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)
     if [ -n "$TRACE" ]; then
       info "Public IP : $(printf '%s\n' "$TRACE" | sed -n 's/^ip=//p')"
       info "Country   : $(printf '%s\n' "$TRACE" | sed -n 's/^loc=//p')"
-      info "WARP      : $(printf '%s\n' "$TRACE" | sed -n 's/^warp=//p')  (on/plus = WARP is the exit; off is normal with a proxy)"
+      info "WARP      : $(printf '%s\n' "$TRACE" | sed -n 's/^warp=//p')  (on/plus = WARP is the exit; off is normal with a proxy / Xray / ByeDPI)"
       [ -s "$ACTIVE_PROXY_FILE" ] && info "Proxy     : $(cat "$ACTIVE_PROXY_FILE")" || info "Proxy     : none"
+      [ "$_m" = "xray" ] && info "Xray      : $(xray_summary)"
       DNS_TRIES=1
       if dns_ready; then info "DNS       : names resolve"; else warn "DNS       : names do NOT resolve (curl exit $DNS_RC)"; fi
     else
@@ -946,14 +1582,21 @@ check_status() {
   fi
 }
 
-show_logs() { [ -f "$LOG_FILE" ] && tail -n 40 "$LOG_FILE" || warn "No log file yet."; }
+show_logs() {
+  [ -f "$LOG_FILE" ] && { say "${CYAN}--- sing-box ---${NC}"; tail -n 40 "$LOG_FILE"; } || warn "No sing-box log yet."
+  [ -s "$HELPER_LOG" ] && { say "${CYAN}--- helper (ByeDPI / Xray-core / wireproxy) ---${NC}"; tail -n 30 "$HELPER_LOG"; }
+  return 0
+}
 
 # Everything needed to find a problem. Prints no passwords or keys.
 doctor() {
   say "${CYAN}=== Root Network Unblocker v$VERSION - diagnostics ===${NC}"
   say "Device       : $(getprop ro.product.manufacturer 2>/dev/null) $(getprop ro.product.model 2>/dev/null) | Android $(getprop ro.build.version.release 2>/dev/null) | $(uname -m) | kernel $(uname -r)"
   say "Root         : $(id 2>/dev/null)"
-  if [ -x "$SINGBOX_BIN" ]; then say "Core         : $("$SINGBOX_BIN" version 2>/dev/null | head -n1)"; else say "Core         : NOT installed (run: install)"; fi
+  if [ -x "$SINGBOX_BIN" ]; then say "sing-box     : $("$SINGBOX_BIN" version 2>/dev/null | head -n1)"; else say "sing-box     : NOT installed (run: install)"; fi
+  if [ -x "$XRAY_BIN" ]; then say "Xray-core    : $("$XRAY_BIN" version 2>/dev/null | head -n1)"; else say "Xray-core    : NOT installed (run: install xray)"; fi
+  if [ -x "$DPI_BIN" ]; then say "ByeDPI       : installed"; else say "ByeDPI       : NOT installed (run: install byedpi)"; fi
+  if [ -x "$WP_BIN" ]; then say "wireproxy    : installed"; else say "wireproxy    : NOT installed (run: install wireproxy)"; fi
   if [ -f "$CRED_FILE" ]; then say "WARP account : present"; else say "WARP account : missing (run: install / renew)"; fi
   say "WARP endpoint: $(cat "$WARP_OK_FILE" 2>/dev/null || echo 'not searched yet')"
   if [ -n "$PROXY_IP" ]; then
@@ -962,7 +1605,9 @@ doctor() {
   else
     say "Saved proxy  : none"
   fi
+  say "Saved Xray   : $(xray_summary)"
   if is_running; then say "Tunnel       : RUNNING, mode $(current_mode), PID $(cat "$PID_FILE")"; else say "Tunnel       : stopped"; fi
+  if helper_alive; then say "Helper       : running, PID $(cat "$HELPER_PID_FILE")"; else say "Helper       : not running"; fi
   say "tun0         : $(ip addr show tun0 2>/dev/null | grep 'inet ' | tr -s ' ' | head -n1)"
   say "Private DNS  : mode=$(asettings get global private_dns_mode 2>/dev/null) host=$(asettings get global private_dns_specifier 2>/dev/null)"
   _ds=$(dns_servers | tr '\n' ' ')
@@ -981,6 +1626,10 @@ doctor() {
   fi
   curl -4 -s -o /dev/null --connect-timeout 5 --max-time 8 https://www.cloudflare.com 2>/dev/null; _rc=$?
   if [ $_rc -eq 0 ]; then say "Name lookup  : OK"; else say "Name lookup  : FAILED (curl exit $_rc; 6 = DNS lookup failed, 28 = timeout)"; fi
+  if is_running && is_helper_mode "$(current_mode)"; then
+    if grep -qi 'process' "$LOG_FILE" 2>/dev/null; then say "Process match: sing-box logged a process-search message - see the log below"; fi
+    say "Process match: the helper's own traffic is excluded by process name (needs /proc access as root)"
+  fi
   if [ -n "$PROXY_IP" ] && [ -n "$PROXY_PORT" ]; then
     if is_running; then
       say "Proxy direct : skipped while the tunnel is running (run 'stop' first to test it)"
@@ -991,10 +1640,23 @@ doctor() {
   fi
   say "${CYAN}--- last sing-box log lines ---${NC}"
   tail -n 15 "$LOG_FILE" 2>/dev/null
+  if [ -s "$HELPER_LOG" ]; then say "${CYAN}--- last helper log lines ---${NC}"; tail -n 10 "$HELPER_LOG" 2>/dev/null; fi
   say "${CYAN}Paste this output when asking for help (it contains no passwords).${NC}"
 }
 
-# ---------------------------------------------------------------- warp / proxy / all commands
+# ---------------------------------------------------------------- warp / proxy / all / dpi / xray / wireproxy commands
+
+# mode_cmd MODE "label" ACTION   (on | off | status)
+mode_cmd() {
+  case "$3" in
+    on)  switch_mode "$1" ;;
+    off|stop)
+      if [ "$(current_mode)" = "$1" ]; then stop_bypass
+      else warn "$2 is not running. (To repair a crashed tunnel use: su -c 'sh $SELF stop')"; fi ;;
+    status|"") check_status ;;
+    *) die "Usage: $2 on | off | status" ;;
+  esac
+}
 
 warp_cmd() {
   case "$1" in
@@ -1043,4 +1705,164 @@ proxy_cmd() {
       ;;
     status|"")
       if [ -n "$PROXY_IP" ]; then info "Saved proxy  : $(proxy_summary)"; else info "Saved proxy  : none"; fi
-      if is_running && [ -s "$
+      if is_running && [ -s "$ACTIVE_PROXY_FILE" ]; then info "Active proxy : $(cat "$ACTIVE_PROXY_FILE")"; else info "Active proxy : none"; fi
+      ;;
+    *) die "Usage: proxy on | proxy off | proxy set | proxy clear | proxy status" ;;
+  esac
+}
+
+all_cmd() {
+  case "$1" in
+    on)  switch_mode both ;;
+    off|stop)
+      # also cleans up after a crashed / killed tunnel (stale tun0, ip rules, IPv6 rule, Private DNS, helper)
+      if is_running || [ -f "$STATE_FILE" ] || [ -f "$HELPER_PID_FILE" ] || ip link show tun0 >/dev/null 2>&1; then stop_bypass; else warn "Nothing is running."; fi ;;
+    status|"") check_status ;;
+    *) die "Usage: all on | all off | all status" ;;
+  esac
+}
+
+xray_cmd() {
+  case "$1" in
+    on|off|stop) mode_cmd xray "Xray-core" "$1" ;;
+    status|"")
+      info "Saved Xray server: $(xray_summary)"
+      if is_running && [ "$(current_mode)" = "xray" ]; then check_status; fi ;;
+    set)
+      [ -t 0 ] || die "'xray set' needs an interactive terminal (or set XRAY_LINK in $USER_CONF)."
+      xray_wizard
+      if [ "$(current_mode)" = "xray" ]; then
+        confirm "Tunnel is running. Restart now to apply the new server?" Y && { stop_bypass; MODE="xray"; start_bypass; }
+      else
+        info "Start it with: xray on"
+      fi ;;
+    clear|remove)
+      conf_del 'XRAY_(LINK|CONFIG)'; XRAY_LINK=""; XRAY_CONFIG=""
+      ok "Saved Xray server removed."
+      if [ "$(current_mode)" = "xray" ]; then stop_bypass; fi ;;
+    *) die "Usage: xray on | xray off | xray set | xray clear | xray status" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- autostart / uninstall
+
+# autostart on [warp|proxy|all|dpi|xray|wireproxy]   (no mode = same as plain 'start --no-ask')
+autostart() {
+  case "$1" in
+    on)
+      case "$2" in
+        "")                          _cmd="start" ;;
+        warp|proxy|dpi|xray|wireproxy) _cmd="$2 on" ;;
+        all|both)                    _cmd="all on" ;;
+        *) die "Usage: autostart on [warp|proxy|all|dpi|xray|wireproxy] | autostart off" ;;
+      esac
+      [ -d /data/adb/service.d ] || mkdir -p /data/adb/service.d
+      cat > "$BOOT_HOOK" <<EOF
+#!/system/bin/sh
+until [ "\$(getprop sys.boot_completed)" = "1" ]; do sleep 5; done
+sleep 20
+sh $SELF $_cmd --no-ask >> $WORK_DIR/boot.log 2>&1
+EOF
+      chmod 755 "$BOOT_HOOK"
+      ok "Autostart enabled ($BOOT_HOOK): $_cmd. Needs Magisk / KernelSU / APatch."
+      [ -z "$2" ] && info "At boot: WARP + proxy if a proxy is saved in $USER_CONF (falls back to WARP only if the proxy fails), otherwise WARP only."
+      ;;
+    off) rm -f "$BOOT_HOOK"; ok "Autostart disabled." ;;
+    *) die "Usage: autostart on [mode] | autostart off" ;;
+  esac
+}
+
+uninstall_all() {
+  is_running && stop_bypass
+  kill_helper
+  rm -f "$BOOT_HOOK"
+  rm -rf "$WORK_DIR"
+  [ -n "$PURGE" ] && rm -f "$CRED_FILE" "$USER_CONF"
+  ok "Uninstalled. (WARP account and saved settings kept in /data/adb; use PURGE=1 to delete them too.)"
+}
+
+usage() {
+  say "${CYAN}Root Network Unblocker v$VERSION${NC}  (sing-box + Xray-core + ByeDPI + wireproxy + WARP, all device traffic)"
+  say ""
+  say "${CYAN}WARP only${NC}  (device -> WARP)"
+  say "  su -c 'sh $SELF warp on'"
+  say "  su -c 'sh $SELF warp off'"
+  say "${CYAN}ByeDPI anti-DPI${NC} (device -> ByeDPI; unblocks ISP-blocked sites locally)"
+  say "  su -c 'sh $SELF dpi on'"
+  say "  su -c 'sh $SELF dpi off'"
+  say "${CYAN}Xray-core${NC}  (device -> your server; vless:// vmess:// trojan:// ss:// link)"
+  say "  su -c 'sh $SELF xray set'       ${YELLOW}# paste the link (or the path of an Xray .json)${NC}"
+  say "  su -c 'sh $SELF xray on'"
+  say "  su -c 'sh $SELF xray off'"
+  say "${CYAN}wireproxy${NC} (device -> WARP in userspace -> internet)"
+  say "  su -c 'sh $SELF wireproxy on'"
+  say "  su -c 'sh $SELF wireproxy off'"
+  say "${CYAN}Proxy only${NC} (device -> proxy)"
+  say "  su -c 'sh $SELF proxy set'      ${YELLOW}# socks5 | socks4 | http | https, ip, port, user/pass${NC}"
+  say "  su -c 'sh $SELF proxy on'"
+  say "  su -c 'sh $SELF proxy off'"
+  say "  su -c 'sh $SELF proxy clear'    ${YELLOW}# forget the saved proxy${NC}"
+  say "${CYAN}WARP + proxy together${NC} (device -> WARP -> proxy)"
+  say "  su -c 'sh $SELF all on'         ${GREEN}# start both${NC}"
+  say "  su -c 'sh $SELF all off'        ${RED}# stop both, restore the network${NC}"
+  say ""
+  say "  su -c 'sh $SELF install [all|singbox|xray|byedpi|wireproxy|warp]'"
+  say "  su -c 'sh $SELF status|logs|doctor|renew|restart'"
+  say "  su -c 'sh $SELF start [--no-ask]'   ${YELLOW}# classic: asks about a proxy${NC}"
+  say "  su -c 'sh $SELF stop'               ${YELLOW}# stops everything (also repairs a crashed tunnel)${NC}"
+  say "  su -c 'sh $SELF autostart on [warp|proxy|all|dpi|xray|wireproxy]'   |   autostart off"
+  say "  su -c 'sh $SELF uninstall'"
+  say "Env: PROXY_TYPE PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS PROXY_SNI PROXY_INSECURE=1"
+  say "     XRAY_LINK  XRAY_CONFIG  XRAY_PORT  DPI_ARGS  DPI_PORT  DPI_TEST_URL  WP_PORT"
+  say "     BLOCK_IPV6=0 (do not block IPv6)  HIDE_PASS=1 (hide password while typing)"
+  say "     PRIVATE_DNS=keep (do not touch Android Private DNS)  KEEP_ON_FAIL=1 (keep a failed tunnel for debugging)"
+  say "     WARP_PORT (2408|500|1701|4500)  WARP_ENDPOINT  TUN_STACK (system|gvisor)  FORCE=1"
+  say "     SB_VER SB_URL  XRAY_VER XRAY_URL  WP_VER WP_URL  BYEDPI_REF BYEDPI_URL BYEDPI_BIN  GH_MIRROR=<prefix for GitHub links>"
+}
+
+# ---- main ----
+case "$1" in
+  ""|help|-h|--help) usage; exit 0 ;;
+  version|-v|--version) say "Root Network Unblocker v$VERSION"; exit 0 ;;
+esac
+
+[ "$(id -u)" -eq 0 ] || die "Root access required. Run with: su -c 'sh $SELF $1'"
+
+PROXY_EXPLICIT=""; [ -n "$PROXY_IP" ] && PROXY_EXPLICIT=1   # proxy given on the command line
+load_user_conf
+WARP_FIXED=""; [ -n "$WARP_ENDPOINT$WARP_PORT" ] && WARP_FIXED=1   # user pinned an endpoint/port -> no auto-search
+SB_VER="${SB_VER:-1.10.1}"
+WP_VER="${WP_VER:-1.0.9}"
+WARP_ENDPOINT="${WARP_ENDPOINT:-162.159.192.1}"
+WARP_PORT="${WARP_PORT:-2408}"
+TUN_STACK="${TUN_STACK:-system}"
+PRIVATE_DNS="${PRIVATE_DNS:-off}"
+XRAY_PORT="${XRAY_PORT:-10808}"
+DPI_PORT="${DPI_PORT:-10801}"
+WP_PORT="${WP_PORT:-40000}"
+MODE=""
+CHAIN_OFFERED=""
+
+for _arg in "$@"; do
+  case "$_arg" in --no-ask|--yes|-y) NOASK=1 ;; esac
+done
+
+case "$1" in
+  install)        install_cmd "$2" ;;
+  start)          start_bypass ;;
+  stop)           all_cmd off ;;
+  restart)        NOASK=1; MODE="$(current_mode)"; is_running && stop_bypass; start_bypass ;;
+  status)         check_status ;;
+  logs)           show_logs ;;
+  doctor)         doctor ;;
+  renew)          renew_warp ;;
+  warp)           warp_cmd "$2" ;;
+  proxy)          proxy_cmd "$2" ;;
+  all|both)       all_cmd "$2" ;;
+  dpi|byedpi)     mode_cmd dpi "ByeDPI" "$2" ;;
+  xray)           xray_cmd "$2" ;;
+  wireproxy|wp)   mode_cmd wireproxy "wireproxy" "$2" ;;
+  autostart)      autostart "$2" "$3" ;;
+  uninstall)      uninstall_all ;;
+  *)              usage; exit 1 ;;
+esac

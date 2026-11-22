@@ -35,6 +35,7 @@ Network Engine| "sing-box"
 Core Engine| "Xray-core"
 Network Component| "ByeDPI / ciadpi"
 Userspace Networking| "wireproxy"
+Network Account| "Cloudflare WARP"
 Shell Interface| Shell Scripts
 Android Integration| Root / Termux
 
@@ -46,7 +47,7 @@ Requirements
 - Root access
 - Termux
 - Internet connection
-- Required system utilities
+- Required system utilities ("curl", "unzip", "clang", "make")
 
 ---
 Setup & Usage (Termux)
@@ -58,7 +59,19 @@ Requires a rooted Android device and Termux.
 Run this single command in Termux:
 
 ```sh
-pkg install -y curl unzip && mkdir -p ~/unblocker && cd ~/unblocker && for f in unblock.sh start.sh stop.sh; do curl -fsSLO "https://raw.githubusercontent.com/slimanabumrahell/Bypass-Blocking-Tool/main/$f"; done && su -c "cp $PWD/unblock.sh /data/local/tmp/unblock.sh && chmod 755 /data/local/tmp/unblock.sh && sh /data/local/tmp/unblock.sh install"
+pkg install -y curl unzip clang make && mkdir -p ~/unblocker && cd ~/unblocker && for f in unblock.sh start.sh stop.sh; do curl -fsSLO "https://raw.githubusercontent.com/slimanabumrahell/Bypass-Blocking-Tool/main/$f"; done && su -c "cp $PWD/unblock.sh /data/local/tmp/unblock.sh && chmod 755 /data/local/tmp/unblock.sh && sh /data/local/tmp/unblock.sh install"
+```
+
+The installer sets up every component: "sing-box", "Xray-core", "wireproxy", "ByeDPI" (compiled once on the phone) and a free Cloudflare WARP account.
+
+Install or repair a single component:
+
+```sh
+su -c 'sh /data/local/tmp/unblock.sh install singbox'
+su -c 'sh /data/local/tmp/unblock.sh install xray'
+su -c 'sh /data/local/tmp/unblock.sh install byedpi'
+su -c 'sh /data/local/tmp/unblock.sh install wireproxy'
+su -c 'sh /data/local/tmp/unblock.sh install warp'
 ```
 
 ### 2. WARP Only (Start / Stop)
@@ -84,6 +97,11 @@ su -c 'sh /data/local/tmp/unblock.sh dpi on'
 su -c 'sh /data/local/tmp/unblock.sh dpi off'
 ```
 
+Custom ByeDPI options (default: `--disorder 1 --auto=torst --tlsrec 1+s`):
+```sh
+su -c "DPI_ARGS='--split 1 --disorder 3+s --auto=torst --tlsrec 1+s' sh /data/local/tmp/unblock.sh dpi on"
+```
+
 ### 4. WARP + Proxy Together (Start / Stop)
 
 Traffic path: `device -> WARP -> proxy -> internet`.
@@ -97,6 +115,76 @@ su -c 'sh /data/local/tmp/unblock.sh proxy on'
 ```sh
 su -c 'sh /data/local/tmp/unblock.sh proxy off'
 ```
+
+### 5. Xray-core (Start / Stop)
+
+Traffic path: `device -> Xray-core -> your server -> internet`.
+
+Supports `vless://`, `vmess://`, `trojan://` and `ss://` links (TCP, WebSocket, gRPC, HTTPUpgrade, XHTTP, TLS, REALITY), or your own Xray `.json` config.
+
+- **Save your server link:**
+```sh
+su -c 'sh /data/local/tmp/unblock.sh xray set'
+```
+- **Start Xray:**
+```sh
+su -c 'sh /data/local/tmp/unblock.sh xray on'
+```
+- **Stop Xray:**
+```sh
+su -c 'sh /data/local/tmp/unblock.sh xray off'
+```
+
+### 6. wireproxy (Start / Stop)
+
+WARP through a userspace WireGuard client: `device -> wireproxy -> WARP -> internet`.
+
+- **Start wireproxy:**
+```sh
+su -c 'sh /data/local/tmp/unblock.sh wireproxy on'
+```
+- **Stop wireproxy:**
+```sh
+su -c 'sh /data/local/tmp/unblock.sh wireproxy off'
+```
+
+### 7. Stop Everything / Status / Diagnostics
+
+```sh
+su -c 'sh /data/local/tmp/unblock.sh stop'
+su -c 'sh /data/local/tmp/unblock.sh status'
+su -c 'sh /data/local/tmp/unblock.sh logs'
+su -c 'sh /data/local/tmp/unblock.sh doctor'
+```
+
+`stop` also repairs a crashed tunnel and restores Private DNS and IPv6.
+
+### 8. Shortcuts and Autostart
+
+```sh
+sh start.sh warp        # or: dpi | xray | wireproxy | proxy | all
+sh stop.sh
+su -c 'sh /data/local/tmp/unblock.sh autostart on dpi'
+su -c 'sh /data/local/tmp/unblock.sh autostart off'
+```
+
+Autostart needs Magisk, KernelSU or APatch.
+
+### 9. Options (environment variables)
+
+Variable| Purpose
+`GH_MIRROR`| Prefix put in front of every GitHub link (when GitHub is blocked)
+`DPI_ARGS`| ByeDPI options
+`XRAY_LINK` / `XRAY_CONFIG`| Xray server link / own config file
+`WARP_ENDPOINT` / `WARP_PORT`| Pin a WARP endpoint (disables the automatic search)
+`TUN_STACK`| `system` (default) or `gvisor`
+`PRIVATE_DNS=keep`| Do not touch Android Private DNS
+`BLOCK_IPV6=0`| Do not block IPv6
+`BYEDPI_BIN` / `BYEDPI_URL`| Use a ready ciadpi binary instead of compiling it
+`KEEP_ON_FAIL=1`| Keep a failed tunnel for debugging
+
+Persistent settings can also be written to `/data/adb/unblock.conf`.
+
 ---
 
 License
