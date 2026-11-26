@@ -82,7 +82,7 @@ need_curl() { command -v curl >/dev/null 2>&1 || die "curl not found. In Termux 
 json_esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
 # Optional persistent settings (/data/adb/unblock.conf). Command-line env wins.
-CONF_VARS="PROXY_TYPE PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS PROXY_SNI PROXY_INSECURE WARP_ENDPOINT WARP_PORT TUN_STACK SB_VER BLOCK_IPV6 HIDE_PASS PRIVATE_DNS KEEP_ON_FAIL DNS_TRIES XRAY_LINK XRAY_CONFIG XRAY_PORT XRAY_VER DPI_ARGS DPI_PORT DPI_TEST_URL WP_PORT WP_VER BYEDPI_REF BYEDPI_URL BYEDPI_BIN SB_URL XRAY_URL WP_URL GH_MIRROR DOH_URL VPN_PKG VPN_UID VPN_STOP_APP SB_LOG"
+CONF_VARS="PROXY_TYPE PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS PROXY_SNI PROXY_INSECURE WARP_ENDPOINT WARP_PORT TUN_STACK SB_VER BLOCK_IPV6 HIDE_PASS PRIVATE_DNS KEEP_ON_FAIL DNS_TRIES XRAY_LINK XRAY_CONFIG XRAY_PORT XRAY_VER DPI_ARGS DPI_PORT DPI_TEST_URL WP_PORT WP_VER BYEDPI_REF BYEDPI_URL BYEDPI_BIN SB_URL XRAY_URL WP_URL GH_MIRROR DOH_URL VPN_PKG VPN_UID VPN_STOP_APP"
 load_user_conf() {
   [ -f "$USER_CONF" ] || return 0
   for v in $CONF_VARS; do
@@ -881,7 +881,7 @@ build_config() {
       load_creds
       if [ "$MODE" = "vpn" ]; then
         # only the VPN app's traffic enters WARP; sing-box itself is pinned to the real interface (no loop through the VPN)
-        TUN_EXTRA="\"include_uid\": [$VPN_UID], \"mtu\": 1280,"
+        TUN_EXTRA="\"include_uid\": [$VPN_UID],"
         STRICT_ROUTE="false"
         POST_RULES=',
       { "port": 853, "outbound": "block" }'
@@ -949,7 +949,7 @@ build_config() {
   ( umask 077
     cat > "$CONFIG_FILE" <<EOF
 {
-  "log": { "level": "${SB_LOG:-warn}", "output": "$LOG_FILE" },
+  "log": { "level": "warn", "output": "$LOG_FILE" },
   "dns": {
     "servers": [ $DNS_SERVER ],
     $DNS_RULES
@@ -1779,8 +1779,7 @@ check_status() {
 }
 
 show_logs() {
-  _n="${1:-40}"; case "$_n" in ""|*[!0-9]*) _n=40 ;; esac
-  [ -f "$LOG_FILE" ] && { say "${CYAN}--- sing-box (last $_n lines) ---${NC}"; tail -n "$_n" "$LOG_FILE"; } || warn "No sing-box log yet."
+  [ -f "$LOG_FILE" ] && { say "${CYAN}--- sing-box ---${NC}"; tail -n 40 "$LOG_FILE"; } || warn "No sing-box log yet."
   [ -s "$HELPER_LOG" ] && { say "${CYAN}--- helper (ByeDPI / Xray-core / wireproxy) ---${NC}"; tail -n 30 "$HELPER_LOG"; }
   return 0
 }
@@ -2010,8 +2009,7 @@ usage() {
   say "  su -c 'sh $SELF all off'        ${RED}# stop both, restore the network${NC}"
   say ""
   say "  su -c 'sh $SELF install [all|singbox|xray|byedpi|wireproxy|warp]'"
-  say "  su -c 'sh $SELF status|doctor|renew|restart'   |   logs [lines]"
-  say "  Debug a hanging app: su -c 'SB_LOG=info sh $SELF vpn on'  then open the app and run: logs 80"
+  say "  su -c 'sh $SELF status|logs|doctor|renew|restart'"
   say "  su -c 'sh $SELF start [--no-ask]'   ${YELLOW}# classic: asks about a proxy${NC}"
   say "  su -c 'sh $SELF stop'               ${YELLOW}# stops everything (also repairs a crashed tunnel)${NC}"
   say "  su -c 'sh $SELF autostart on [warp|proxy|all|dpi|xray|wireproxy|vpn]'   |   autostart off"
@@ -2057,7 +2055,7 @@ case "$1" in
   stop)           all_cmd off ;;
   restart)        NOASK=1; MODE="$(current_mode)"; is_running && stop_bypass; start_bypass ;;
   status)         check_status ;;
-  logs)           show_logs "$2" ;;
+  logs)           show_logs ;;
   doctor)         doctor ;;
   renew)          renew_warp ;;
   warp)           warp_cmd "$2" ;;
