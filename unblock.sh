@@ -1283,12 +1283,21 @@ find_wp_endpoint() {
 
 DEFAULT_VPN_PKG="network.mysterium.vpn"
 
-pkg_installed() { pm list packages 2>/dev/null | grep -qx "package:$1"; }
+# Termux exports LD_PRELOAD / LD_LIBRARY_PATH, which break Android's own tools (pm, am, cmd...) when run through su.
+sysrun() { env -u LD_PRELOAD -u LD_LIBRARY_PATH "$@"; }
+
+# installed? (folder check first: it needs no Android tool; then pm / cmd with a clean environment)
+pkg_installed() {
+  { [ -d "/data/data/$1" ] || [ -d "/data/user/0/$1" ]; } && return 0
+  sysrun pm list packages 2>/dev/null | grep -qx "package:$1" && return 0
+  sysrun cmd package list packages 2>/dev/null | grep -qx "package:$1"
+}
 
 # uid of an installed app
 pkg_uid() {
   _u=$(stat -c %u "/data/data/$1" 2>/dev/null)
-  case "$_u" in ""|*[!0-9]*) _u=$(dumpsys package "$1" 2>/dev/null | grep -m1 -o 'userId=[0-9]*' | cut -d= -f2) ;; esac
+  case "$_u" in ""|*[!0-9]*) _u=$(stat -c %u "/data/user/0/$1" 2>/dev/null) ;; esac
+  case "$_u" in ""|*[!0-9]*) _u=$(sysrun dumpsys package "$1" 2>/dev/null | grep -m1 -o 'userId=[0-9]*' | cut -d= -f2) ;; esac
   case "$_u" in ""|*[!0-9]*) return 1 ;; esac
   printf '%s' "$_u"
 }
@@ -1315,9 +1324,9 @@ prepare_vpn() {
 }
 
 launch_vpn_app() {
-  monkey -p "$VPN_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 && return 0
-  _c=$(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$VPN_PKG" 2>/dev/null | tail -n1)
-  [ -n "$_c" ] && am start -n "$_c" >/dev/null 2>&1
+  sysrun monkey -p "$VPN_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 && return 0
+  _c=$(sysrun cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$VPN_PKG" 2>/dev/null | tail -n1)
+  [ -n "$_c" ] && sysrun am start -n "$_c" >/dev/null 2>&1
 }
 
 # the WARP tunnel is up and carries ONLY the VPN app; now start the app
@@ -1338,6 +1347,7 @@ vpn_wizard() {
   say "${CYAN}--- VPN app ---${NC}"
   say "  1) Mysterium  ($DEFAULT_VPN_PKG)"
   say "  2) Another VPN app (type its package name)"
+  say "  3) Search my installed apps by name"
   while :; do
     ask _c "Choice [1]: "
     case "$_c" in
@@ -1345,10 +1355,13 @@ vpn_wizard() {
       2)    ask _pk "Package name (e.g. com.example.vpn): "
             printf '%s' "$_pk" | grep -Eq '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' && break
             warn "That is not a valid package name." ;;
-      *) warn "Please choose 1 or 2." ;;
+      3)    ask _kw "Part of the app/package name (e.g. myst or vpn): "
+            _found=$(ls /data/data 2>/dev/null | grep -i -- "$_kw" | head -n 20)
+            if [ -n "$_found" ]; then say "${GREEN}Found:${NC}"; printf '%s\n' "$_found" | sed 's/^/   /'; else warn "Nothing found for '$_kw'."; fi ;;
+      *) warn "Please choose 1, 2 or 3." ;;
     esac
   done
-  pkg_installed "$_pk" || warn "$_pk is not installed on this phone yet (it is saved anyway)."
+  pkg_installed "$_pk" || warn "$_pk was not found on this phone (it is saved anyway; if the name is wrong choose 3 to search)."
   conf_del 'VPN_PKG'; conf_put VPN_PKG "$_pk"; VPN_PKG="$_pk"
   ok "VPN app saved: $_pk"
 }
@@ -1647,7 +1660,7 @@ start_bypass() {
 stop_bypass() {
   info "Stopping tunnel..."
   if [ "$VPN_STOP_APP" = "1" ] && [ "$(cat "$MODE_FILE" 2>/dev/null)" = "vpn" ]; then
-    am force-stop "${VPN_PKG:-$DEFAULT_VPN_PKG}" >/dev/null 2>&1 && info "VPN app stopped."
+    sysrun am force-stop "${VPN_PKG:-$DEFAULT_VPN_PKG}" >/dev/null 2>&1 && info "VPN app stopped."
   fi
   kill_core
   kill_helper
