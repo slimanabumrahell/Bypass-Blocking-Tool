@@ -883,6 +883,8 @@ build_config() {
         # only the VPN app's traffic enters WARP; sing-box itself is pinned to the real interface (no loop through the VPN)
         TUN_EXTRA="\"include_uid\": [$VPN_UID],"
         STRICT_ROUTE="false"
+        POST_RULES=',
+      { "port": 853, "outbound": "block" }'
         ROUTE_IFACE="\"auto_detect_interface\": false, \"default_interface\": \"$PHY_IFACE\","
       fi
       OUTBOUNDS="$(wg_outbound)"
@@ -1030,7 +1032,6 @@ pd_usable() { [ -f "$STATE_FILE" ] && grep -q "^PD_OK='1'" "$STATE_FILE"; }
 # lookups failing while Android is still validating it. PRIVATE_DNS=keep leaves it untouched.
 apply_private_dns() {
   [ "$PRIVATE_DNS" = "keep" ] && return 0
-  [ "$MODE" = "vpn" ] && return 0      # the tunnel carries one app only: leave the system DNS settings alone
   if pd_usable; then
     asettings put global private_dns_mode off || warn "Could not switch Private DNS off."
   else
