@@ -1337,10 +1337,32 @@ prepare_vpn() {
   info "VPN app: $VPN_PKG (uid $VPN_UID) | network: $PHY_IFACE"
 }
 
+# opens the VPN app; tries several ways (monkey, am with the resolved activity, am with the launcher intent, dumpsys)
+# LAUNCH_ERR keeps the last error text when all of them fail
 launch_vpn_app() {
-  sysrun monkey -p "$VPN_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 && return 0
-  _c=$(sysrun cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$VPN_PKG" 2>/dev/null | tail -n1)
-  [ -n "$_c" ] && sysrun am start -n "$_c" >/dev/null 2>&1
+  LAUNCH_ERR=""
+  _bad() { case "$1" in *"No activities found"*|*"rror"*|*"xception"*|*"not found"*|*"denied"*) return 0 ;; esac; return 1; }
+  for _w in sysrun ""; do
+    _o=$($_w monkey -p "$VPN_PKG" -c android.intent.category.LAUNCHER 1 2>&1); _r=$?
+    if [ $_r -eq 0 ] && ! _bad "$_o"; then return 0; fi
+    LAUNCH_ERR="$_o"
+    _c=$($_w cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$VPN_PKG" 2>/dev/null | tail -n1)
+    case "$_c" in */*)
+      _o=$($_w am start --user 0 -n "$_c" 2>&1); _r=$?
+      if [ $_r -eq 0 ] && ! _bad "$_o"; then return 0; fi
+      LAUNCH_ERR="$_o" ;;
+    esac
+    _o=$($_w am start --user 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$VPN_PKG" 2>&1); _r=$?
+    if [ $_r -eq 0 ] && ! _bad "$_o"; then return 0; fi
+    LAUNCH_ERR="$_o"
+    _c=$($_w dumpsys package "$VPN_PKG" 2>/dev/null | grep -A4 'android.intent.action.MAIN' | grep -o "$VPN_PKG/[A-Za-z0-9_.$]*" | head -n1)
+    if [ -n "$_c" ]; then
+      _o=$($_w am start --user 0 -n "$_c" 2>&1); _r=$?
+      if [ $_r -eq 0 ] && ! _bad "$_o"; then return 0; fi
+      LAUNCH_ERR="$_o"
+    fi
+  done
+  return 1
 }
 
 # the WARP tunnel is up and carries ONLY the VPN app; now start the app
@@ -1351,7 +1373,11 @@ finish_vpn_start() {
     return 1
   fi
   ok "WARP tunnel is up for $VPN_PKG (uid $VPN_UID). Everything the VPN app sends now goes through WARP."
-  if launch_vpn_app; then ok "VPN app launched. Press CONNECT inside the app."; else warn "Could not open the app automatically - open $VPN_PKG yourself and press CONNECT."; fi
+  if launch_vpn_app; then ok "VPN app launched. Press CONNECT inside the app."
+  else
+    warn "Could not open the app automatically - the WARP tunnel IS ready: open the app yourself and press CONNECT."
+    [ -n "$LAUNCH_ERR" ] && warn "(reason: $(printf '%s' "$LAUNCH_ERR" | head -n 2 | tr '\n' ' '))"
+  fi
   info "Path: other apps -> VPN app -> WARP -> internet.  Check your IP in a browser once the VPN is connected."
   info "Stop everything with: su -c 'sh $SELF vpn off'   (disconnect the VPN app first, or use VPN_STOP_APP=1)"
   return 0
