@@ -5,6 +5,7 @@
 #   sh start.sh dpi        -> ByeDPI           (device -> ByeDPI)
 #   sh start.sh xray       -> Xray-core        (device -> your server; set it first: unblock.sh xray set)
 #   sh start.sh wireproxy  -> wireproxy        (device -> WARP in userspace)
+#   sh start.sh vpn        -> VPN app over WARP (e.g. Mysterium; WARP first, then the app opens)
 #   sh start.sh proxy      -> proxy only       (device -> proxy)
 #   sh start.sh all        -> WARP + proxy     (device -> WARP -> proxy)
 #   sh start.sh            -> classic: asks whether to use a proxy
@@ -28,7 +29,7 @@ fi
 [ -f "$SELF" ] || { echo "[x] $SELF not found. Put unblock.sh next to start.sh."; exit 1; }
 
 case "$1" in
-  warp|proxy|all|dpi|xray|wireproxy)  _m="$1"; shift; exec sh "$SELF" "$_m" on "$@" ;;
+  warp|proxy|all|dpi|xray|wireproxy|vpn)  _m="$1"; shift; exec sh "$SELF" "$_m" on "$@" ;;
   status|logs|doctor)                 exec sh "$SELF" "$@" ;;
   *)                                  exec sh "$SELF" start "$@" ;;
 esac

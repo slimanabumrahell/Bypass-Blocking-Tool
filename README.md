@@ -36,6 +36,7 @@ Core Engine| "Xray-core"
 Network Component| "ByeDPI / ciadpi"
 Userspace Networking| "wireproxy"
 Network Account| "Cloudflare WARP"
+VPN App Support| Any VPN app (Mysterium by default)
 Shell Interface| Shell Scripts
 Android Integration| Root / Termux
 
@@ -148,7 +149,30 @@ su -c 'sh /data/local/tmp/unblock.sh wireproxy on'
 su -c 'sh /data/local/tmp/unblock.sh wireproxy off'
 ```
 
-### 7. Stop Everything / Status / Diagnostics
+### 7. VPN App over WARP (Start / Stop)
+
+Runs WARP first, then opens your VPN app (default: Mysterium) so that the app connects through WARP: `VPN app -> WARP -> internet`.
+
+Only the VPN app's traffic is sent into WARP, so the other apps keep using the VPN normally.
+
+- **Choose the VPN app (one-time, default is Mysterium):**
+```sh
+su -c 'sh /data/local/tmp/unblock.sh vpn set'
+```
+- **Start WARP + open the VPN app:**
+```sh
+su -c 'sh /data/local/tmp/unblock.sh vpn on'
+```
+Then press CONNECT inside the VPN app.
+
+- **Stop (disconnect the VPN app first):**
+```sh
+su -c 'sh /data/local/tmp/unblock.sh vpn off'
+```
+
+The VPN app must be disconnected when you run `vpn on` (WARP has to start before the VPN). Use `VPN_STOP_APP=1` to also close the app on `vpn off`.
+
+### 8. Stop Everything / Status / Diagnostics
 
 ```sh
 su -c 'sh /data/local/tmp/unblock.sh stop'
@@ -159,10 +183,10 @@ su -c 'sh /data/local/tmp/unblock.sh doctor'
 
 `stop` also repairs a crashed tunnel and restores Private DNS and IPv6.
 
-### 8. Shortcuts and Autostart
+### 9. Shortcuts and Autostart
 
 ```sh
-sh start.sh warp        # or: dpi | xray | wireproxy | proxy | all
+sh start.sh warp        # or: dpi | xray | wireproxy | vpn | proxy | all
 sh stop.sh
 su -c 'sh /data/local/tmp/unblock.sh autostart on dpi'
 su -c 'sh /data/local/tmp/unblock.sh autostart off'
@@ -170,7 +194,7 @@ su -c 'sh /data/local/tmp/unblock.sh autostart off'
 
 Autostart needs Magisk, KernelSU or APatch.
 
-### 9. Options (environment variables)
+### 10. Options (environment variables)
 
 Variable| Purpose
 `GH_MIRROR`| Prefix put in front of every GitHub link (when GitHub is blocked)
@@ -181,6 +205,8 @@ Variable| Purpose
 `PRIVATE_DNS=keep`| Do not touch Android Private DNS
 `BLOCK_IPV6=0`| Do not block IPv6
 `BYEDPI_BIN` / `BYEDPI_URL`| Use a ready ciadpi binary instead of compiling it
+`VPN_PKG`| Package name of the VPN app (default `network.mysterium.vpn`)
+`VPN_STOP_APP=1`| Also close the VPN app on `vpn off`
 `KEEP_ON_FAIL=1`| Keep a failed tunnel for debugging
 
 Persistent settings can also be written to `/data/adb/unblock.conf`.

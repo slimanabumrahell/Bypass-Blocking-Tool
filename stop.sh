@@ -5,7 +5,7 @@
 #   sh stop.sh all        -> same
 #   sh stop.sh warp       -> stop only WARP  (proxy keeps running if it was chained)
 #   sh stop.sh proxy      -> stop only the proxy (WARP keeps running if it was chained)
-#   sh stop.sh dpi | xray | wireproxy -> stop that mode
+#   sh stop.sh dpi | xray | wireproxy | vpn -> stop that mode
 
 SELF="/data/local/tmp/unblock.sh"
 HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
@@ -23,5 +23,6 @@ case "$1" in
   dpi)       exec sh "$SELF" dpi off ;;
   xray)      exec sh "$SELF" xray off ;;
   wireproxy) exec sh "$SELF" wireproxy off ;;
+  vpn)       exec sh "$SELF" vpn off ;;
   *)         exec sh "$SELF" all off ;;
 esac

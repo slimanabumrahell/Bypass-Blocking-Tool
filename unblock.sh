@@ -8,6 +8,7 @@
 #           dpi       = device -> ByeDPI -> internet               (local anti-DPI, no server needed)
 #           xray      = device -> Xray-core -> your server         (vless / vmess / trojan / shadowsocks link)
 #           wireproxy = device -> wireproxy (WARP, userspace) -> internet
+#           vpn       = VPN app (e.g. Mysterium) -> WARP -> internet   (WARP starts first, then the VPN app is launched)
 #
 # Commands: install [all|singbox|xray|byedpi|wireproxy|warp] | start [--no-ask] | stop | restart
 #           status | logs | doctor | renew
@@ -17,6 +18,7 @@
 #           dpi   on|off|status
 #           xray  on|off|set|clear|status
 #           wireproxy on|off|status
+#           vpn   on|off|set|status
 #           autostart on [mode]|off | uninstall | version | help
 #
 # Written for Android's mksh (/system/bin/sh): no bashisms, no "local", no awk.
@@ -79,7 +81,7 @@ need_curl() { command -v curl >/dev/null 2>&1 || die "curl not found. In Termux 
 json_esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
 # Optional persistent settings (/data/adb/unblock.conf). Command-line env wins.
-CONF_VARS="PROXY_TYPE PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS PROXY_SNI PROXY_INSECURE WARP_ENDPOINT WARP_PORT TUN_STACK SB_VER BLOCK_IPV6 HIDE_PASS PRIVATE_DNS KEEP_ON_FAIL DNS_TRIES XRAY_LINK XRAY_CONFIG XRAY_PORT XRAY_VER DPI_ARGS DPI_PORT DPI_TEST_URL WP_PORT WP_VER BYEDPI_REF BYEDPI_URL BYEDPI_BIN SB_URL XRAY_URL WP_URL GH_MIRROR DOH_URL"
+CONF_VARS="PROXY_TYPE PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS PROXY_SNI PROXY_INSECURE WARP_ENDPOINT WARP_PORT TUN_STACK SB_VER BLOCK_IPV6 HIDE_PASS PRIVATE_DNS KEEP_ON_FAIL DNS_TRIES XRAY_LINK XRAY_CONFIG XRAY_PORT XRAY_VER DPI_ARGS DPI_PORT DPI_TEST_URL WP_PORT WP_VER BYEDPI_REF BYEDPI_URL BYEDPI_BIN SB_URL XRAY_URL WP_URL GH_MIRROR DOH_URL VPN_PKG VPN_STOP_APP"
 load_user_conf() {
   [ -f "$USER_CONF" ] || return 0
   for v in $CONF_VARS; do
@@ -870,9 +872,18 @@ build_config() {
   PRE_RULES=""
   POST_RULES=""
   FIND_PROC="false"
+  TUN_EXTRA=""
+  STRICT_ROUTE="true"
+  ROUTE_IFACE='"auto_detect_interface": true,'
   case "$MODE" in
-    warp)
+    warp|vpn)
       load_creds
+      if [ "$MODE" = "vpn" ]; then
+        # only the VPN app's traffic enters WARP; sing-box itself is pinned to the real interface (no loop through the VPN)
+        TUN_EXTRA="\"include_uid\": [$VPN_UID],"
+        STRICT_ROUTE="false"
+        ROUTE_IFACE="\"auto_detect_interface\": false, \"default_interface\": \"$PHY_IFACE\","
+      fi
       OUTBOUNDS="$(wg_outbound)"
       FINAL_TAG="warp-out"
       DNS_SERVER='{ "tag": "cf-dns", "address": "1.1.1.1", "detour": "warp-out" }'
@@ -948,7 +959,8 @@ build_config() {
       "interface_name": "tun0",
       "inet4_address": "172.19.0.1/30",
       "auto_route": true,
-      "strict_route": true,
+      $TUN_EXTRA
+      "strict_route": $STRICT_ROUTE,
       "stack": "$TUN_STACK",
       "sniff": true
     }
@@ -960,7 +972,7 @@ build_config() {
     { "type": "dns", "tag": "dns-out" }
   ],
   "route": {
-    "auto_detect_interface": true,
+    $ROUTE_IFACE
     "find_process": $FIND_PROC,
     "final": "$FINAL_TAG",
     "rules": [
@@ -1017,6 +1029,7 @@ pd_usable() { [ -f "$STATE_FILE" ] && grep -q "^PD_OK='1'" "$STATE_FILE"; }
 # lookups failing while Android is still validating it. PRIVATE_DNS=keep leaves it untouched.
 apply_private_dns() {
   [ "$PRIVATE_DNS" = "keep" ] && return 0
+  [ "$MODE" = "vpn" ] && return 0      # the tunnel carries one app only: leave the system DNS settings alone
   if pd_usable; then
     asettings put global private_dns_mode off || warn "Could not switch Private DNS off."
   else
@@ -1046,7 +1059,13 @@ block_ipv6() {
   unblock_v6_rules
   ip6tables -N "$V6_CHAIN" 2>/dev/null
   ip6tables -A "$V6_CHAIN" -o lo -j RETURN 2>/dev/null
-  ip6tables -A "$V6_CHAIN" -j REJECT 2>/dev/null || ip6tables -A "$V6_CHAIN" -j DROP 2>/dev/null
+  if [ "$MODE" = "vpn" ]; then
+    # only the VPN app is tunnelled, so only ITS IPv6 is refused (other apps keep IPv6)
+    ip6tables -A "$V6_CHAIN" -m owner --uid-owner "$VPN_UID" -j REJECT 2>/dev/null \
+      || warn "ip6tables owner match is not available - the VPN app's IPv6 is not blocked (it may bypass WARP over IPv6)."
+  else
+    ip6tables -A "$V6_CHAIN" -j REJECT 2>/dev/null || ip6tables -A "$V6_CHAIN" -j DROP 2>/dev/null
+  fi
   ip6tables -I OUTPUT 1 -j "$V6_CHAIN" 2>/dev/null || warn "Could not install the IPv6 block rule."
 }
 
@@ -1260,6 +1279,97 @@ find_wp_endpoint() {
   return 1
 }
 
+# ---------------------------------------------------------------- VPN app on top of WARP (e.g. Mysterium)
+
+DEFAULT_VPN_PKG="network.mysterium.vpn"
+
+pkg_installed() { pm list packages 2>/dev/null | grep -qx "package:$1"; }
+
+# uid of an installed app
+pkg_uid() {
+  _u=$(stat -c %u "/data/data/$1" 2>/dev/null)
+  case "$_u" in ""|*[!0-9]*) _u=$(dumpsys package "$1" 2>/dev/null | grep -m1 -o 'userId=[0-9]*' | cut -d= -f2) ;; esac
+  case "$_u" in ""|*[!0-9]*) return 1 ;; esac
+  printf '%s' "$_u"
+}
+
+# the real (non-VPN) network interface the phone uses right now
+phy_iface() {
+  _d=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+  [ -n "$_d" ] || return 1
+  printf '%s' "$_d"
+}
+
+is_vpn_iface() { case "$1" in tun*|ppp*|wg*|tap*|ipsec*|utun*) return 0 ;; esac; return 1; }
+
+# checks before the network is touched: app installed, its uid, the real interface
+prepare_vpn() {
+  VPN_PKG="${VPN_PKG:-$DEFAULT_VPN_PKG}"
+  pkg_installed "$VPN_PKG" || die "VPN app '$VPN_PKG' is not installed. Install it, or choose another app: su -c 'sh $SELF vpn set'"
+  VPN_UID=$(pkg_uid "$VPN_PKG") || die "Could not read the uid of $VPN_PKG."
+  PHY_IFACE=$(phy_iface) || die "Could not detect the phone's network interface (is the internet connected?)."
+  if is_vpn_iface "$PHY_IFACE"; then
+    die "A VPN is already connected ($PHY_IFACE). Disconnect the VPN app first, then run 'vpn on' again (WARP must start BEFORE the VPN)."
+  fi
+  info "VPN app: $VPN_PKG (uid $VPN_UID) | network: $PHY_IFACE"
+}
+
+launch_vpn_app() {
+  monkey -p "$VPN_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 && return 0
+  _c=$(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$VPN_PKG" 2>/dev/null | tail -n1)
+  [ -n "$_c" ] && am start -n "$_c" >/dev/null 2>&1
+}
+
+# the WARP tunnel is up and carries ONLY the VPN app; now start the app
+finish_vpn_start() {
+  if ! ip link show tun0 >/dev/null 2>&1; then
+    warn "The WARP tunnel did not come up."
+    rollback_start
+    return 1
+  fi
+  ok "WARP tunnel is up for $VPN_PKG (uid $VPN_UID). Everything the VPN app sends now goes through WARP."
+  if launch_vpn_app; then ok "VPN app launched. Press CONNECT inside the app."; else warn "Could not open the app automatically - open $VPN_PKG yourself and press CONNECT."; fi
+  info "Path: other apps -> VPN app -> WARP -> internet.  Check your IP in a browser once the VPN is connected."
+  info "Stop everything with: su -c 'sh $SELF vpn off'   (disconnect the VPN app first, or use VPN_STOP_APP=1)"
+  return 0
+}
+
+vpn_wizard() {
+  say "${CYAN}--- VPN app ---${NC}"
+  say "  1) Mysterium  ($DEFAULT_VPN_PKG)"
+  say "  2) Another VPN app (type its package name)"
+  while :; do
+    ask _c "Choice [1]: "
+    case "$_c" in
+      ""|1) _pk="$DEFAULT_VPN_PKG"; break ;;
+      2)    ask _pk "Package name (e.g. com.example.vpn): "
+            printf '%s' "$_pk" | grep -Eq '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' && break
+            warn "That is not a valid package name." ;;
+      *) warn "Please choose 1 or 2." ;;
+    esac
+  done
+  pkg_installed "$_pk" || warn "$_pk is not installed on this phone yet (it is saved anyway)."
+  conf_del 'VPN_PKG'; conf_put VPN_PKG "$_pk"; VPN_PKG="$_pk"
+  ok "VPN app saved: $_pk"
+}
+
+vpn_cmd() {
+  case "$1" in
+    on)  switch_mode vpn ;;
+    off|stop)
+      if [ "$(current_mode)" = "vpn" ]; then stop_bypass
+      else warn "VPN mode is not running. (To repair a crashed tunnel use: su -c 'sh $SELF stop')"; fi ;;
+    set)
+      [ -t 0 ] || die "'vpn set' needs an interactive terminal (or set VPN_PKG in $USER_CONF)."
+      vpn_wizard ;;
+    status|"")
+      info "VPN app: ${VPN_PKG:-$DEFAULT_VPN_PKG}"
+      if [ "$(current_mode)" = "vpn" ]; then check_status; fi ;;
+    *) die "Usage: vpn on | vpn off | vpn set | vpn status" ;;
+  esac
+}
+
+
 # ---------------------------------------------------------------- health checks
 
 # 0 and sets T_IP / T_LOC / T_WARP when traffic passes through the tunnel (uses IPs first, no DNS needed)
@@ -1430,7 +1540,7 @@ start_bypass() {
   if is_running; then warn "Already running (mode: $(current_mode)). Use 'warp|proxy|all|dpi|xray|wireproxy on' to switch, or 'stop'."; return 0; fi
 
   case "$MODE" in
-    warp|dpi|xray|wireproxy) clear_proxy_vars ;;
+    warp|dpi|xray|wireproxy|vpn) clear_proxy_vars ;;
     proxy|both)              ensure_proxy ;;
     *)                       maybe_ask_proxy
                              if [ -n "$PROXY_IP" ]; then MODE="both"; else MODE="warp"; fi ;;
@@ -1457,6 +1567,7 @@ start_bypass() {
   if is_helper_mode "$MODE"; then
     prepare_helper
   fi
+  [ "$MODE" = "vpn" ] && prepare_vpn
   STARTING=1; trap 'die "Interrupted."' INT TERM
 
   build_config
@@ -1466,7 +1577,7 @@ start_bypass() {
   save_state
   block_ipv6
 
-  case "$MODE" in warp|both)
+  case "$MODE" in warp|both|vpn)
     if [ -z "$WARP_FIXED" ]; then
       if ! find_warp_endpoint; then
         say "--- last log lines ---"; tail -n 15 "$LOG_FILE" 2>/dev/null
@@ -1484,6 +1595,7 @@ start_bypass() {
     dpi)       info "Starting tunnel: device -> ByeDPI -> internet" ;;
     xray)      info "Starting tunnel: device -> Xray-core -> internet" ;;
     wireproxy) info "Starting tunnel: device -> wireproxy (WARP) -> internet" ;;
+    vpn)       info "Starting tunnel: VPN app ($VPN_PKG) -> WARP -> internet" ;;
   esac
   launch_core
 
@@ -1496,6 +1608,12 @@ start_bypass() {
 
   printf '%s' "$MODE" > "$MODE_FILE"
   if [ "$MODE" = "proxy" ] || [ "$MODE" = "both" ]; then proxy_summary > "$ACTIVE_PROXY_FILE"; else rm -f "$ACTIVE_PROXY_FILE"; fi
+
+  if [ "$MODE" = "vpn" ]; then
+    STARTING=""; trap - INT TERM
+    finish_vpn_start
+    return $?
+  fi
 
   if ! verify_tunnel; then
     STARTING=""; trap - INT TERM
@@ -1528,6 +1646,9 @@ start_bypass() {
 
 stop_bypass() {
   info "Stopping tunnel..."
+  if [ "$VPN_STOP_APP" = "1" ] && [ "$(cat "$MODE_FILE" 2>/dev/null)" = "vpn" ]; then
+    am force-stop "${VPN_PKG:-$DEFAULT_VPN_PKG}" >/dev/null 2>&1 && info "VPN app stopped."
+  fi
   kill_core
   kill_helper
   cleanup_leftovers
@@ -1550,7 +1671,7 @@ switch_mode() {
 mode_label() {
   case "$1" in
     warp) printf 'WARP only' ;; proxy) printf 'proxy only' ;; both) printf 'WARP + proxy' ;;
-    dpi) printf 'ByeDPI (anti-DPI)' ;; xray) printf 'Xray-core' ;; wireproxy) printf 'wireproxy (WARP, userspace)' ;;
+    dpi) printf 'ByeDPI (anti-DPI)' ;; vpn) printf 'VPN app over WARP' ;; xray) printf 'Xray-core' ;; wireproxy) printf 'wireproxy (WARP, userspace)' ;;
     *) printf 'unknown' ;;
   esac
 }
@@ -1563,6 +1684,11 @@ check_status() {
     if is_helper_mode "$_m"; then
       if helper_alive; then info "Helper    : running (PID $(cat "$HELPER_PID_FILE"))"
       else warn "Helper    : NOT running - traffic is blocked. Run: su -c 'sh $SELF restart'"; fi
+    fi
+    if [ "$_m" = "vpn" ]; then
+      info "VPN app  : ${VPN_PKG:-$DEFAULT_VPN_PKG} (only this app is tunnelled through WARP)"
+      info "Note     : this shell is NOT tunnelled, so check the IP from inside a browser while the VPN is connected."
+      return 0
     fi
     TRACE=$(curl -4 -s --connect-timeout 6 --max-time 10 https://1.1.1.1/cdn-cgi/trace 2>/dev/null)
     [ -n "$TRACE" ] || TRACE=$(curl -4 -s --connect-timeout 6 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)
@@ -1606,6 +1732,7 @@ doctor() {
     say "Saved proxy  : none"
   fi
   say "Saved Xray   : $(xray_summary)"
+  say "VPN app      : ${VPN_PKG:-$DEFAULT_VPN_PKG} $(pkg_installed "${VPN_PKG:-$DEFAULT_VPN_PKG}" && echo '(installed)' || echo '(not installed)')"
   if is_running; then say "Tunnel       : RUNNING, mode $(current_mode), PID $(cat "$PID_FILE")"; else say "Tunnel       : stopped"; fi
   if helper_alive; then say "Helper       : running, PID $(cat "$HELPER_PID_FILE")"; else say "Helper       : not running"; fi
   say "tun0         : $(ip addr show tun0 2>/dev/null | grep 'inet ' | tr -s ' ' | head -n1)"
@@ -1752,9 +1879,9 @@ autostart() {
     on)
       case "$2" in
         "")                          _cmd="start" ;;
-        warp|proxy|dpi|xray|wireproxy) _cmd="$2 on" ;;
+        warp|proxy|dpi|xray|wireproxy|vpn) _cmd="$2 on" ;;
         all|both)                    _cmd="all on" ;;
-        *) die "Usage: autostart on [warp|proxy|all|dpi|xray|wireproxy] | autostart off" ;;
+        *) die "Usage: autostart on [warp|proxy|all|dpi|xray|wireproxy|vpn] | autostart off" ;;
       esac
       [ -d /data/adb/service.d ] || mkdir -p /data/adb/service.d
       cat > "$BOOT_HOOK" <<EOF
@@ -1797,6 +1924,10 @@ usage() {
   say "${CYAN}wireproxy${NC} (device -> WARP in userspace -> internet)"
   say "  su -c 'sh $SELF wireproxy on'"
   say "  su -c 'sh $SELF wireproxy off'"
+  say "${CYAN}VPN app over WARP${NC} (e.g. Mysterium: WARP starts first, then the VPN app opens and connects through it)"
+  say "  su -c 'sh $SELF vpn set'        ${YELLOW}# choose the VPN app (default: Mysterium)${NC}"
+  say "  su -c 'sh $SELF vpn on'"
+  say "  su -c 'sh $SELF vpn off'"
   say "${CYAN}Proxy only${NC} (device -> proxy)"
   say "  su -c 'sh $SELF proxy set'      ${YELLOW}# socks5 | socks4 | http | https, ip, port, user/pass${NC}"
   say "  su -c 'sh $SELF proxy on'"
@@ -1810,10 +1941,10 @@ usage() {
   say "  su -c 'sh $SELF status|logs|doctor|renew|restart'"
   say "  su -c 'sh $SELF start [--no-ask]'   ${YELLOW}# classic: asks about a proxy${NC}"
   say "  su -c 'sh $SELF stop'               ${YELLOW}# stops everything (also repairs a crashed tunnel)${NC}"
-  say "  su -c 'sh $SELF autostart on [warp|proxy|all|dpi|xray|wireproxy]'   |   autostart off"
+  say "  su -c 'sh $SELF autostart on [warp|proxy|all|dpi|xray|wireproxy|vpn]'   |   autostart off"
   say "  su -c 'sh $SELF uninstall'"
   say "Env: PROXY_TYPE PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS PROXY_SNI PROXY_INSECURE=1"
-  say "     XRAY_LINK  XRAY_CONFIG  XRAY_PORT  DPI_ARGS  DPI_PORT  DPI_TEST_URL  WP_PORT"
+  say "     XRAY_LINK  XRAY_CONFIG  XRAY_PORT  DPI_ARGS  DPI_PORT  DPI_TEST_URL  WP_PORT  VPN_PKG  VPN_STOP_APP=1"
   say "     BLOCK_IPV6=0 (do not block IPv6)  HIDE_PASS=1 (hide password while typing)"
   say "     PRIVATE_DNS=keep (do not touch Android Private DNS)  KEEP_ON_FAIL=1 (keep a failed tunnel for debugging)"
   say "     WARP_PORT (2408|500|1701|4500)  WARP_ENDPOINT  TUN_STACK (system|gvisor)  FORCE=1"
@@ -1862,6 +1993,7 @@ case "$1" in
   dpi|byedpi)     mode_cmd dpi "ByeDPI" "$2" ;;
   xray)           xray_cmd "$2" ;;
   wireproxy|wp)   mode_cmd wireproxy "wireproxy" "$2" ;;
+  vpn)            vpn_cmd "$2" ;;
   autostart)      autostart "$2" "$3" ;;
   uninstall)      uninstall_all ;;
   *)              usage; exit 1 ;;
