@@ -47,6 +47,7 @@ WARP_OK_FILE="$WORK_DIR/warp.ok"
 CRED_FILE="/data/adb/warp.conf"
 OLD_CRED_FILE="$WORK_DIR/warp_creds.env"
 USER_CONF="/data/adb/unblock.conf"
+PKG_LIST="/data/system/packages.list"     # Android keeps every installed app here: "package uid ..."
 BOOT_HOOK="/data/adb/service.d/99-unblock.sh"
 V6_CHAIN="UNBLOCK_V6"
 
@@ -81,7 +82,7 @@ need_curl() { command -v curl >/dev/null 2>&1 || die "curl not found. In Termux 
 json_esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
 # Optional persistent settings (/data/adb/unblock.conf). Command-line env wins.
-CONF_VARS="PROXY_TYPE PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS PROXY_SNI PROXY_INSECURE WARP_ENDPOINT WARP_PORT TUN_STACK SB_VER BLOCK_IPV6 HIDE_PASS PRIVATE_DNS KEEP_ON_FAIL DNS_TRIES XRAY_LINK XRAY_CONFIG XRAY_PORT XRAY_VER DPI_ARGS DPI_PORT DPI_TEST_URL WP_PORT WP_VER BYEDPI_REF BYEDPI_URL BYEDPI_BIN SB_URL XRAY_URL WP_URL GH_MIRROR DOH_URL VPN_PKG VPN_STOP_APP"
+CONF_VARS="PROXY_TYPE PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS PROXY_SNI PROXY_INSECURE WARP_ENDPOINT WARP_PORT TUN_STACK SB_VER BLOCK_IPV6 HIDE_PASS PRIVATE_DNS KEEP_ON_FAIL DNS_TRIES XRAY_LINK XRAY_CONFIG XRAY_PORT XRAY_VER DPI_ARGS DPI_PORT DPI_TEST_URL WP_PORT WP_VER BYEDPI_REF BYEDPI_URL BYEDPI_BIN SB_URL XRAY_URL WP_URL GH_MIRROR DOH_URL VPN_PKG VPN_UID VPN_STOP_APP"
 load_user_conf() {
   [ -f "$USER_CONF" ] || return 0
   for v in $CONF_VARS; do
@@ -1286,21 +1287,32 @@ DEFAULT_VPN_PKG="network.mysterium.vpn"
 # Termux exports LD_PRELOAD / LD_LIBRARY_PATH, which break Android's own tools (pm, am, cmd...) when run through su.
 sysrun() { env -u LD_PRELOAD -u LD_LIBRARY_PATH "$@"; }
 
-# installed? (folder check first: it needs no Android tool; then pm / cmd with a clean environment)
-pkg_installed() {
-  { [ -d "/data/data/$1" ] || [ -d "/data/user/0/$1" ]; } && return 0
-  sysrun pm list packages 2>/dev/null | grep -qx "package:$1" && return 0
-  sysrun cmd package list packages 2>/dev/null | grep -qx "package:$1"
+# Installed apps are read straight from Android's own list (a plain file, no Android tool needed).
+# Prints "package uid" lines; falls back to pm / the app folders when the file cannot be read.
+pkg_lines() {
+  if [ -r "$PKG_LIST" ] && [ -s "$PKG_LIST" ]; then
+    while read -r _n _u _r; do printf '%s %s\n' "$_n" "$_u"; done < "$PKG_LIST"
+    return 0
+  fi
+  _o=$(sysrun pm list packages -U 2>/dev/null | sed -n 's/^package:\([^ ]*\) uid:\([0-9]*\).*/\1 \2/p')
+  if [ -n "$_o" ]; then printf '%s\n' "$_o"; return 0; fi
+  for _d in /data/data/* /data/user/0/*; do
+    [ -d "$_d" ] || continue
+    _n=${_d##*/}; _u=$(stat -c %u "$_d" 2>/dev/null)
+    printf '%s %s\n' "$_n" "${_u:-0}"
+  done
 }
 
-# uid of an installed app
 pkg_uid() {
-  _u=$(stat -c %u "/data/data/$1" 2>/dev/null)
-  case "$_u" in ""|*[!0-9]*) _u=$(stat -c %u "/data/user/0/$1" 2>/dev/null) ;; esac
-  case "$_u" in ""|*[!0-9]*) _u=$(sysrun dumpsys package "$1" 2>/dev/null | grep -m1 -o 'userId=[0-9]*' | cut -d= -f2) ;; esac
+  _u=$(pkg_lines | while read -r _n _x; do [ "$_n" = "$1" ] && { printf '%s' "$_x"; break; }; done)
   case "$_u" in ""|*[!0-9]*) return 1 ;; esac
   printf '%s' "$_u"
 }
+
+pkg_installed() { pkg_uid "$1" >/dev/null; }
+
+# list installed packages whose name contains $1
+pkg_search() { pkg_lines | while read -r _n _x; do case "$_n" in *"$1"*) printf '%s (uid %s)\n' "$_n" "$_x" ;; esac; done | head -n 25; }
 
 # the real (non-VPN) network interface the phone uses right now
 phy_iface() {
@@ -1314,8 +1326,10 @@ is_vpn_iface() { case "$1" in tun*|ppp*|wg*|tap*|ipsec*|utun*) return 0 ;; esac;
 # checks before the network is touched: app installed, its uid, the real interface
 prepare_vpn() {
   VPN_PKG="${VPN_PKG:-$DEFAULT_VPN_PKG}"
-  pkg_installed "$VPN_PKG" || die "VPN app '$VPN_PKG' is not installed. Install it, or choose another app: su -c 'sh $SELF vpn set'"
-  VPN_UID=$(pkg_uid "$VPN_PKG") || die "Could not read the uid of $VPN_PKG."
+  if [ -z "$VPN_UID" ]; then
+    VPN_UID=$(pkg_uid "$VPN_PKG") || die "VPN app '$VPN_PKG' was not found. Run: su -c 'sh $SELF vpn scan'  (or choose another app: vpn set)"
+  fi
+  printf '%s' "$VPN_UID" | grep -Eq '^[0-9]+$' || die "VPN_UID must be a number."
   PHY_IFACE=$(phy_iface) || die "Could not detect the phone's network interface (is the internet connected?)."
   if is_vpn_iface "$PHY_IFACE"; then
     die "A VPN is already connected ($PHY_IFACE). Disconnect the VPN app first, then run 'vpn on' again (WARP must start BEFORE the VPN)."
@@ -1356,8 +1370,8 @@ vpn_wizard() {
             printf '%s' "$_pk" | grep -Eq '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' && break
             warn "That is not a valid package name." ;;
       3)    ask _kw "Part of the app/package name (e.g. myst or vpn): "
-            _found=$(ls /data/data 2>/dev/null | grep -i -- "$_kw" | head -n 20)
-            if [ -n "$_found" ]; then say "${GREEN}Found:${NC}"; printf '%s\n' "$_found" | sed 's/^/   /'; else warn "Nothing found for '$_kw'."; fi ;;
+            _found=$(pkg_search "$_kw")
+            if [ -n "$_found" ]; then say "${GREEN}Found:${NC}"; printf '%s\n' "$_found" | sed 's/^/   /'; else warn "Nothing found for '$_kw' (the match is on the PACKAGE name, e.g. 'myst' or 'vpn'). Try: vpn scan"; fi ;;
       *) warn "Please choose 1, 2 or 3." ;;
     esac
   done
@@ -1366,8 +1380,24 @@ vpn_wizard() {
   ok "VPN app saved: $_pk"
 }
 
+# vpn scan [word]: shows what the script can see (to find out why an app is not detected)
+vpn_scan() {
+  say "${CYAN}--- vpn scan ---${NC}"
+  say "id            : $(id 2>/dev/null)"
+  if [ -r "$PKG_LIST" ]; then say "packages.list : readable, $(grep -c '' "$PKG_LIST") apps"; else say "packages.list : NOT readable ($PKG_LIST)"; fi
+  say "app folders   : $(ls /data/data 2>/dev/null | grep -c '') in /data/data, $(ls /data/user/0 2>/dev/null | grep -c '') in /data/user/0"
+  say "pm            : $(sysrun pm list packages 2>&1 | head -n 2 | tr '\n' ' ')"
+  say "users         : $(ls /data/user 2>/dev/null | tr '\n' ' ')"
+  _w="${1:-vpn}"
+  say "${CYAN}Apps matching '$_w':${NC}"
+  _f=$(pkg_search "$_w"); if [ -n "$_f" ]; then printf '%s\n' "$_f" | sed 's/^/   /'; else say "   (none)"; fi
+  say "Saved VPN app : ${VPN_PKG:-$DEFAULT_VPN_PKG}"
+  say "${CYAN}If the app is not listed, tell me what is printed above. You can also bypass detection: VPN_PKG=<package> VPN_UID=<uid> sh $SELF vpn on${NC}"
+}
+
 vpn_cmd() {
   case "$1" in
+    scan) vpn_scan "$2" ;;
     on)  switch_mode vpn ;;
     off|stop)
       if [ "$(current_mode)" = "vpn" ]; then stop_bypass
@@ -1378,7 +1408,7 @@ vpn_cmd() {
     status|"")
       info "VPN app: ${VPN_PKG:-$DEFAULT_VPN_PKG}"
       if [ "$(current_mode)" = "vpn" ]; then check_status; fi ;;
-    *) die "Usage: vpn on | vpn off | vpn set | vpn status" ;;
+    *) die "Usage: vpn on | vpn off | vpn set | vpn scan [word] | vpn status" ;;
   esac
 }
 
@@ -1939,6 +1969,7 @@ usage() {
   say "  su -c 'sh $SELF wireproxy off'"
   say "${CYAN}VPN app over WARP${NC} (e.g. Mysterium: WARP starts first, then the VPN app opens and connects through it)"
   say "  su -c 'sh $SELF vpn set'        ${YELLOW}# choose the VPN app (default: Mysterium)${NC}"
+  say "  su -c 'sh $SELF vpn scan [word]'  ${YELLOW}# shows which apps the script can see${NC}"
   say "  su -c 'sh $SELF vpn on'"
   say "  su -c 'sh $SELF vpn off'"
   say "${CYAN}Proxy only${NC} (device -> proxy)"
@@ -2006,7 +2037,7 @@ case "$1" in
   dpi|byedpi)     mode_cmd dpi "ByeDPI" "$2" ;;
   xray)           xray_cmd "$2" ;;
   wireproxy|wp)   mode_cmd wireproxy "wireproxy" "$2" ;;
-  vpn)            vpn_cmd "$2" ;;
+  vpn)            vpn_cmd "$2" "$3" ;;
   autostart)      autostart "$2" "$3" ;;
   uninstall)      uninstall_all ;;
   *)              usage; exit 1 ;;
